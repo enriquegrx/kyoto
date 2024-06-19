@@ -21,8 +21,7 @@ async fn main() {
     let mut addresses = HashSet::new();
     addresses.insert(address);
     // Add preferred peers to connect to
-    let peer = IpAddr::V4(Ipv4Addr::new(95, 217, 198, 121));
-    // let peer_2 = IpAddr::V4(Ipv4Addr::new(23, 137, 57, 100));
+    let peer = IpAddr::V4(Ipv4Addr::new(23, 137, 57, 100));
     // Create a new node builder
     let builder = NodeBuilder::new(bitcoin::Network::Signet);
     // Add node preferences and build the node/client
@@ -33,8 +32,8 @@ async fn main() {
         .add_scripts(addresses)
         // Only scan blocks strictly after an anchor checkpoint
         .anchor_checkpoint(HeaderCheckpoint::new(
-            180_000,
-            BlockHash::from_str("0000000870f15246ba23c16e370a7ffb1fc8a3dcf8cb4492882ed4b0e3d4cd26")
+            190_000,
+            BlockHash::from_str("0000013a6143b7360b7ba3834316b3265ee9072dde440bd45f99c01c42abaef2")
                 .unwrap(),
         ))
         // The number of connections we would like to maintain
