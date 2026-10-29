@@ -961,6 +961,87 @@ async fn no_second_connection_to_a_connected_peer() {
 }
 
 #[tokio::test]
+async fn whitelist_only_reconnects_to_a_dropped_peer() {
+    setup_debug_output();
+    let (bitcoind, socket_addr) = start_bitcoind(true).unwrap();
+    let rpc = &bitcoind.client;
+    let miner = rpc.new_address().unwrap();
+    mine_blocks(rpc, &miner, 10, 2).await;
+    let best = best_hash(rpc);
+    let host = (IpAddr::V4(*socket_addr.ip()), Some(socket_addr.port()));
+    let builder = bip157::builder::Builder::new(bitcoin::Network::Regtest)
+        .chain_state(ChainState::Checkpoint(HashCheckpoint::from_genesis(
+            bitcoin::Network::Regtest,
+        )))
+        .add_peer(host)
+        .whitelist_only()
+        .retry_whitelist();
+    let (node, client) = builder.build();
+    let handle = tokio::task::spawn(async move { node.run().await });
+    let Client {
+        requester,
+        info_rx,
+        warn_rx,
+        event_rx: mut channel,
+    } = client;
+    tokio::task::spawn(async move { print_logs(info_rx, warn_rx).await });
+    sync_assert(&best, &mut channel).await;
+    // The peer drops us; the node must come back to it rather than stop.
+    disconnect_all(rpc);
+    mine_blocks(rpc, &miner, 2, 1).await;
+    let best = best_hash(rpc);
+    tokio::time::timeout(Duration::from_secs(60), sync_assert(&best, &mut channel))
+        .await
+        .expect("the node did not sync the new blocks after the peer dropped");
+    assert!(!handle.is_finished());
+    requester.shutdown().unwrap();
+    rpc.stop().unwrap();
+}
+
+#[tokio::test]
+async fn whitelist_only_exits_when_the_peer_drops_without_retry() {
+    setup_debug_output();
+    let (bitcoind, socket_addr) = start_bitcoind(true).unwrap();
+    let rpc = &bitcoind.client;
+    let miner = rpc.new_address().unwrap();
+    mine_blocks(rpc, &miner, 10, 2).await;
+    let best = best_hash(rpc);
+    let host = (IpAddr::V4(*socket_addr.ip()), Some(socket_addr.port()));
+    let builder = bip157::builder::Builder::new(bitcoin::Network::Regtest)
+        .chain_state(ChainState::Checkpoint(HashCheckpoint::from_genesis(
+            bitcoin::Network::Regtest,
+        )))
+        .add_peer(host)
+        .whitelist_only();
+    let (node, client) = builder.build();
+    let handle = tokio::task::spawn(async move { node.run().await });
+    let Client {
+        requester: _,
+        info_rx,
+        warn_rx,
+        event_rx: mut channel,
+    } = client;
+    tokio::task::spawn(async move { print_logs(info_rx, warn_rx).await });
+    sync_assert(&best, &mut channel).await;
+    disconnect_all(rpc);
+    let result = tokio::time::timeout(Duration::from_secs(30), handle)
+        .await
+        .expect("the node kept running after its only whitelist peer dropped")
+        .unwrap();
+    assert!(result.is_err());
+    rpc.stop().unwrap();
+}
+
+fn disconnect_all(rpc: &bitcoind::Client) {
+    let peers = rpc.call::<serde_json::Value>("getpeerinfo", &[]).unwrap();
+    for peer in peers.as_array().unwrap() {
+        let id = peer["id"].clone();
+        rpc.call::<serde_json::Value>("disconnectnode", &[serde_json::json!(""), id])
+            .unwrap();
+    }
+}
+
+#[tokio::test]
 async fn headers_only_sync_then_rescan() {
     setup_debug_output();
     let (bitcoind, socket_addr) = start_bitcoind(true).unwrap();

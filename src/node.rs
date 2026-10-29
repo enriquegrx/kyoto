@@ -68,6 +68,7 @@ impl Node {
             required_peers,
             white_list,
             whitelist_only,
+            retry_whitelist,
             chain_state,
             connection_type,
             peer_timeout_config,
@@ -93,6 +94,7 @@ impl Node {
             block_type,
             white_list,
             whitelist_only,
+            retry_whitelist,
             Arc::clone(&dialog),
             connection_type,
             peer_timeout_config,
@@ -325,8 +327,8 @@ impl Node {
                         self.dialog.send_warning(Warning::CouldNotConnect);
                     }
                 }
-                // Keep the peers we have.
-                None if live > 0 => (),
+                // Keep the peers we have, or wait to retry the configured ones.
+                None if live > 0 || self.peer_map.retries_configured_peers() => (),
                 None => return Err(NodeError::NoReachablePeers),
             }
         }

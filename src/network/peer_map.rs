@@ -3,6 +3,7 @@ use std::{
     fmt::Debug,
     net::{IpAddr, Ipv4Addr},
     sync::Arc,
+    time::Duration,
 };
 
 use addrman::Record;
@@ -18,6 +19,7 @@ use tokio::{
         Mutex,
     },
     task::JoinHandle,
+    time::Instant,
 };
 
 use crate::{
@@ -38,6 +40,10 @@ use super::{AddressBook, ConnectionType, MainThreadMessage, PeerThreadMessage};
 const LOCAL_HOST: IpAddr = IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1));
 // Draws from the address book before giving up on finding a peer we are not connected to.
 const MAX_SELECT_ATTEMPTS: usize = 32;
+// Wait before retrying the configured peers (`retry_whitelist`), doubled after each
+// retry that does not end in a connection.
+const MIN_RETRY_DELAY: Duration = Duration::from_secs(1);
+const MAX_RETRY_DELAY: Duration = Duration::from_secs(64);
 
 fn deliver(
     ptx: &Sender<MainThreadMessage>,
@@ -89,6 +95,7 @@ enum GossipSubscriptionStatus {
 pub(crate) struct PeerMap {
     pub(crate) tx_queue: Arc<Mutex<BroadcastQueue>>,
     pub(crate) whitelist_only: bool,
+    retry_whitelist: bool,
     current_id: PeerId,
     network: Network,
     block_type: BlockType,
@@ -98,6 +105,10 @@ pub(crate) struct PeerMap {
     db: Arc<Mutex<AddressBook>>,
     connector: ConnectionType,
     whitelist: Whitelist,
+    // The peers the user configured, kept to reconnect to them with `retry_whitelist`.
+    configured: Whitelist,
+    next_retry: Option<Instant>,
+    retry_delay: Duration,
     dialog: Arc<Dialog>,
     timeout_config: PeerTimeoutConfig,
 }
@@ -110,6 +121,7 @@ impl PeerMap {
         block_type: BlockType,
         whitelist: Whitelist,
         whitelist_only: bool,
+        retry_whitelist: bool,
         dialog: Arc<Dialog>,
         connection_type: ConnectionType,
         timeout_config: PeerTimeoutConfig,
@@ -117,6 +129,7 @@ impl PeerMap {
         Self {
             tx_queue: Arc::new(Mutex::new(BroadcastQueue::new())),
             whitelist_only,
+            retry_whitelist,
             current_id: PeerId(0),
             network,
             block_type,
@@ -125,7 +138,10 @@ impl PeerMap {
             gossip: GossipSubscriptionStatus::Unsubscribed,
             db: Arc::new(Mutex::new(AddressBook::new())),
             connector: connection_type,
+            configured: whitelist.clone(),
             whitelist,
+            next_retry: None,
+            retry_delay: MIN_RETRY_DELAY,
             dialog,
             timeout_config,
         }
@@ -310,6 +326,9 @@ impl PeerMap {
     // as long as it is not from the same netgroup. If there are no peers in the database, try DNS.
     // When `whitelist_only` is set, only whitelist peers are used.
     pub async fn next_peer(&mut self) -> Option<Record> {
+        if self.retries_configured_peers() && self.whitelist.is_empty() {
+            self.retry_configured();
+        }
         while let Some(peer) = self.whitelist.pop() {
             let port = peer
                 .port
@@ -409,6 +428,34 @@ impl PeerMap {
         None
     }
 
+    // Whether a node short of peers should keep running to reconnect to its configured peers.
+    pub fn retries_configured_peers(&self) -> bool {
+        self.whitelist_only && self.retry_whitelist && !self.configured.is_empty()
+    }
+
+    // Queue the configured peers we are not connected to, at most once per retry delay.
+    fn retry_configured(&mut self) {
+        let now = Instant::now();
+        if self.next_retry.is_some_and(|at| now < at) {
+            return;
+        }
+        let connected = self.connected();
+        let default_port = default_port_from_network(&self.network);
+        self.whitelist = self
+            .configured
+            .iter()
+            .filter(|peer| match &peer.address {
+                TrustedPeerInner::Addr(addr) => {
+                    !connected.contains(&(addr.clone(), peer.port.unwrap_or(default_port)))
+                }
+                TrustedPeerInner::Hostname(_) => true,
+            })
+            .cloned()
+            .collect();
+        self.next_retry = Some(now + self.retry_delay);
+        self.retry_delay = (self.retry_delay * 2).min(MAX_RETRY_DELAY);
+    }
+
     // Address and port of every live connection.
     fn connected(&self) -> Vec<(AddrV2, u16)> {
         self.map
@@ -420,6 +467,7 @@ impl PeerMap {
 
     // We tried this peer and successfully connected.
     pub async fn tried(&mut self, nonce: PeerId) {
+        self.retry_delay = MIN_RETRY_DELAY;
         if let Some(peer) = self.map.get(&nonce) {
             let mut db = self.db.lock().await;
             db.tried(&peer.record);

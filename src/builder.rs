@@ -56,6 +56,15 @@ impl Builder {
         self
     }
 
+    /// With [`whitelist_only`](Self::whitelist_only), reconnect to the whitelist peers when
+    /// they disconnect instead of exiting with
+    /// [`NodeError::NoReachablePeers`](crate::error::NodeError::NoReachablePeers). Retries
+    /// start one second apart and back off up to about a minute while no connection succeeds.
+    pub fn retry_whitelist(mut self) -> Self {
+        self.config.retry_whitelist = true;
+        self
+    }
+
     /// Add preferred peers to try to connect to.
     pub fn add_peers(mut self, whitelist: impl IntoIterator<Item = TrustedPeer>) -> Self {
         self.config.white_list.extend(whitelist);
