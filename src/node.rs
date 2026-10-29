@@ -319,13 +319,15 @@ impl Node {
                 connected: live,
                 required,
             });
-            let address = self
-                .peer_map
-                .next_peer()
-                .await
-                .ok_or(NodeError::NoReachablePeers)?;
-            if self.peer_map.dispatch(address).await.is_err() {
-                self.dialog.send_warning(Warning::CouldNotConnect);
+            match self.peer_map.next_peer().await {
+                Some(address) => {
+                    if self.peer_map.dispatch(address).await.is_err() {
+                        self.dialog.send_warning(Warning::CouldNotConnect);
+                    }
+                }
+                // Keep the peers we have.
+                None if live > 0 => (),
+                None => return Err(NodeError::NoReachablePeers),
             }
         }
         if self.peer_map.needs_gossip_listener() {

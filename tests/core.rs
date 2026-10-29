@@ -928,6 +928,39 @@ async fn whitelist_only_sync() {
 }
 
 #[tokio::test]
+async fn no_second_connection_to_a_connected_peer() {
+    setup_debug_output();
+    let (bitcoind, socket_addr) = start_bitcoind(true).unwrap();
+    let rpc = &bitcoind.client;
+    let miner = rpc.new_address().unwrap();
+    mine_blocks(rpc, &miner, 10, 2).await;
+    let host = (IpAddr::V4(*socket_addr.ip()), Some(socket_addr.port()));
+    // Two peers wanted, only one node exists: the address book holds it once it
+    // connects, and it must not be picked again as the second peer.
+    let builder = bip157::builder::Builder::new(bitcoin::Network::Regtest)
+        .chain_state(ChainState::Checkpoint(HashCheckpoint::from_genesis(
+            bitcoin::Network::Regtest,
+        )))
+        .required_peers(2)
+        .add_peer(host);
+    let (node, client) = builder.build();
+    tokio::task::spawn(async move { node.run().await });
+    let Client {
+        requester,
+        info_rx,
+        warn_rx,
+        event_rx: _,
+    } = client;
+    tokio::task::spawn(async move { print_logs(info_rx, warn_rx).await });
+    tokio::time::sleep(Duration::from_secs(8)).await;
+    let peers = requester.peer_info().await.unwrap();
+    let addrs: Vec<_> = peers.iter().map(|(addr, _)| addr.clone()).collect();
+    assert_eq!(addrs.len(), 1, "expected one connection, got {addrs:?}");
+    requester.shutdown().unwrap();
+    rpc.stop().unwrap();
+}
+
+#[tokio::test]
 async fn headers_only_sync_then_rescan() {
     setup_debug_output();
     let (bitcoind, socket_addr) = start_bitcoind(true).unwrap();

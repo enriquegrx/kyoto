@@ -36,6 +36,8 @@ use crate::{
 use super::{AddressBook, ConnectionType, MainThreadMessage, PeerThreadMessage};
 
 const LOCAL_HOST: IpAddr = IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1));
+// Draws from the address book before giving up on finding a peer we are not connected to.
+const MAX_SELECT_ATTEMPTS: usize = 32;
 
 fn deliver(
     ptx: &Sender<MainThreadMessage>,
@@ -394,7 +396,26 @@ impl PeerMap {
             let source = AddrV2::Ipv4(Ipv4Addr::new(1, 1, 1, 1));
             db_lock.add_gossiped(addr_iter, &source);
         }
-        db_lock.select()
+        // The address book holds the peers we are connected to: picking one of them again
+        // would open a second connection to the same node.
+        let connected = self.connected();
+        for _ in 0..MAX_SELECT_ATTEMPTS {
+            let record = db_lock.select()?;
+            if !connected.contains(&record.network_addr()) {
+                return Some(record);
+            }
+        }
+        crate::debug!("Every address picked is already connected");
+        None
+    }
+
+    // Address and port of every live connection.
+    fn connected(&self) -> Vec<(AddrV2, u16)> {
+        self.map
+            .values()
+            .filter(|peer| !peer.handle.is_finished())
+            .map(|peer| peer.record.network_addr())
+            .collect()
     }
 
     // We tried this peer and successfully connected.
