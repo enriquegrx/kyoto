@@ -1,6 +1,7 @@
 //! Structures and checkpoints related to the blockchain.
 //!
 //! Notably, [`checkpoints`] contains known Bitcoin block hashes and heights with significant work, so Kyoto nodes do not have to sync from genesis.
+pub(crate) mod batches;
 pub(crate) mod block_queue;
 #[allow(clippy::module_inception)]
 pub(crate) mod chain;
@@ -107,7 +108,6 @@ pub(crate) struct FilterCommitment {
 
 #[derive(Debug, Clone)]
 pub(crate) struct FilterRequestState {
-    pub last_filter_request: Option<FilterRequest>,
     pub last_filter_header_request: Option<FilterHeaderRequest>,
     pub pending_batch: Option<(Vec<PeerId>, CFHeaderBatch)>,
     pub agreement_state: FilterHeaderAgreements,
@@ -117,7 +117,6 @@ pub(crate) struct FilterRequestState {
 impl FilterRequestState {
     pub(crate) fn new(required: u8) -> Self {
         Self {
-            last_filter_request: None,
             last_filter_header_request: None,
             pending_batch: None,
             agreement_state: FilterHeaderAgreements::new(required),
@@ -138,12 +137,6 @@ impl FilterRequestState {
     pub(crate) fn was_recently_requested(&self, hash: &BlockHash) -> bool {
         self.prev_cf_header_stop_hashes.contains(hash)
     }
-}
-
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct FilterRequest {
-    pub next_height: u32,
-    pub stop_height: u32,
 }
 
 #[derive(Debug, Clone, Copy)]

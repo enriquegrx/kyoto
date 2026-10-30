@@ -1,4 +1,4 @@
-use std::{sync::Arc, time::Duration};
+use std::{collections::HashSet, sync::Arc, time::Duration};
 
 use bitcoin::{
     block::Header,
@@ -60,6 +60,8 @@ pub struct Node {
     client_recv: UnboundedReceiver<ClientMessage>,
     peer_recv: Receiver<PeerThreadMessage>,
     headers_only_sync: bool,
+    // Peers that completed the handshake and may be asked for filters.
+    filter_peers: HashSet<PeerId>,
 }
 
 impl Node {
@@ -121,6 +123,7 @@ impl Node {
                 client_recv: crx,
                 peer_recv: mrx,
                 headers_only_sync,
+                filter_peers: HashSet::new(),
             },
             client,
         )
@@ -144,6 +147,8 @@ impl Node {
         loop {
             // Try to advance the state of the node
             self.advance_state(&mut last_block);
+            // Give a batch of filters to every peer that is not downloading one
+            self.request_filters();
             // Connect to more peers if we need them and remove old connections
             self.dispatch().await?;
             // If there are blocks we need in the queue, we should request them of a random peer
@@ -415,7 +420,7 @@ impl Node {
 
     // After we receiving some chain-syncing message, we decide what chain of data needs to be
     // requested next.
-    fn next_stateful_message(&mut self) -> Option<MainThreadMessage> {
+    fn next_stateful_message(&mut self, peer: PeerId) -> Option<MainThreadMessage> {
         if self.state == NodeState::Behind {
             let headers = GetHeadersMessage {
                 version: WTXID_VERSION,
@@ -431,12 +436,41 @@ impl Node {
             return Some(MainThreadMessage::GetFilterHeaders(
                 self.chain.next_cf_header_message(),
             ));
-        } else if !self.chain.is_filters_synced() {
-            return Some(MainThreadMessage::GetFilters(
-                self.chain.next_filter_message(),
-            ));
+        } else if !self.chain.is_filters_synced() && !self.chain.is_requesting_filters(peer) {
+            return self
+                .chain
+                .next_filter_message(peer)
+                .map(MainThreadMessage::GetFilters);
         }
         None
+    }
+
+    // Every peer downloads its own batch of filters. Peers that disconnected release theirs.
+    fn request_filters(&mut self) {
+        let live = self.peer_map.live_ids();
+        let gone: Vec<PeerId> = self
+            .filter_peers
+            .iter()
+            .filter(|peer| !live.contains(peer))
+            .copied()
+            .collect();
+        for peer in gone {
+            self.filter_peers.remove(&peer);
+            self.chain.forget_filter_peer(peer);
+        }
+        if self.state != NodeState::FilterHeadersSynced {
+            return;
+        }
+        let peers: Vec<PeerId> = self.filter_peers.iter().copied().collect();
+        for peer in peers {
+            if self.chain.is_requesting_filters(peer) {
+                continue;
+            }
+            if let Some(message) = self.chain.next_filter_message(peer) {
+                self.peer_map
+                    .send_message(peer, MainThreadMessage::GetFilters(message));
+            }
+        }
     }
 
     // We accepted a handshake with a peer but we may disconnect if they do not support CBF
@@ -460,6 +494,7 @@ impl Node {
             }
         }
         self.peer_map.tried(nonce).await;
+        self.filter_peers.insert(nonce);
         // First we signal for ADDRV2 support
         self.peer_map
             .send_message(nonce, MainThreadMessage::SendAddrV2);
@@ -526,7 +561,7 @@ impl Node {
                 return Some(MainThreadMessage::Disconnect);
             }
         }
-        self.next_stateful_message()
+        self.next_stateful_message(peer_id)
     }
 
     // Compact filter headers may result in a number of outcomes, including the need to audit filters.
@@ -538,7 +573,9 @@ impl Node {
         match self.chain.sync_cf_headers(peer_id, cf_headers) {
             Ok(potential_message) => match potential_message {
                 CFHeaderChanges::AddedToQueue => None,
-                CFHeaderChanges::Extended => self.next_stateful_message(),
+                // Filter batches go to each peer separately, see `request_filters`.
+                CFHeaderChanges::Extended if self.chain.is_cf_headers_synced() => None,
+                CFHeaderChanges::Extended => self.next_stateful_message(peer_id),
                 CFHeaderChanges::Conflict => {
                     self.dialog.send_warning(Warning::UnexpectedSyncError {
                         warning: "Found a conflict while peers are sending filter headers".into(),
@@ -564,12 +601,14 @@ impl Node {
         peer_id: PeerId,
         filter: CFilter,
     ) -> Option<MainThreadMessage> {
-        match self.chain.sync_filter(filter) {
+        match self.chain.sync_filter(peer_id, filter) {
             Ok(potential_message) => {
                 let FilterCheck { was_last_in_batch } = potential_message;
                 if was_last_in_batch && !self.chain.is_filters_synced() {
-                    let next_filters = self.chain.next_filter_message();
-                    return Some(MainThreadMessage::GetFilters(next_filters));
+                    return self
+                        .chain
+                        .next_filter_message(peer_id)
+                        .map(MainThreadMessage::GetFilters);
                 }
                 None
             }
@@ -687,10 +726,9 @@ impl Node {
                         self.chain.next_cf_header_message(),
                     ))
                 } else {
+                    // `request_filters` gives each peer a batch.
                     self.state = NodeState::FilterHeadersSynced;
-                    Some(MainThreadMessage::GetFilters(
-                        self.chain.next_filter_message(),
-                    ))
+                    None
                 }
             }
         }

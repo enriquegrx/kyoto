@@ -160,6 +160,15 @@ impl PeerMap {
             .count()
     }
 
+    // The ids of the peers with live connections
+    pub fn live_ids(&self) -> Vec<PeerId> {
+        self.map
+            .iter()
+            .filter(|(_, peer)| !peer.handle.is_finished())
+            .map(|(id, _)| *id)
+            .collect()
+    }
+
     // Add a new trusted peer to the whitelist
     pub fn add_trusted_peer(&mut self, peer: TrustedPeer) {
         self.whitelist.push(peer);
