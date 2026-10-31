@@ -1,14 +1,22 @@
 extern crate alloc;
-use std::{collections::BTreeMap, sync::Arc};
+use std::{
+    collections::{BTreeMap, HashSet},
+    sync::Arc,
+    time::Instant,
+};
 
 use bitcoin::{
     block::Header,
-    p2p::message_filter::{CFHeaders, CFilter, GetCFHeaders, GetCFilters},
+    p2p::message_filter::{CFCheckpt, CFHeaders, CFilter, GetCFCheckpt, GetCFHeaders, GetCFilters},
     BlockHash, Network,
 };
 
 use super::{
     batches::{FilterBatches, Received},
+    cf_ranges::{
+        CheckpointVotes, RangeCheck, Ranges, Vote, CHECKPOINT_INTERVAL, CHECKPOINT_TIMEOUT,
+        RANGE_CHECKPOINTS,
+    },
     error::{CFHeaderSyncError, CFilterSyncError, HeaderSyncError},
     graph::{AcceptHeaderChanges, BlockTree, HeaderRejection},
     CFHeaderBatch, CFHeaderChanges, ChainState, Filter, FilterCheck, FilterHeaderRequest,
@@ -24,6 +32,7 @@ pub(crate) struct Chain {
     pub(crate) header_chain: BlockTree,
     request_state: FilterRequestState,
     filter_batches: FilterBatches,
+    cf_plan: CfPlan,
     network: Network,
     dialog: Arc<Dialog>,
     filter_type: FilterType,
@@ -57,6 +66,7 @@ impl Chain {
             header_chain,
             request_state: FilterRequestState::new(quorum_required),
             filter_batches: FilterBatches::default(),
+            cf_plan: CfPlan::NotStarted,
             network,
             dialog,
             filter_type,
@@ -124,6 +134,8 @@ impl Chain {
                     self.clear_compact_filter_queue();
                     // Requested and buffered filters may belong to the disconnected blocks.
                     self.filter_batches.clear();
+                    // So may checkpoints and ranges of filter headers.
+                    self.cf_plan = CfPlan::NotStarted;
                     let disconnected_event = Event::ChainUpdate(BlockHeaderChanges::Reorganized {
                         accepted,
                         reorganized: disconnected,
@@ -431,7 +443,208 @@ impl Chain {
     pub(crate) fn clear_filters(&mut self) {
         self.header_chain.reset_filter_state();
         self.filter_batches.clear();
+        self.cf_plan = CfPlan::NotStarted;
     }
+
+    // The requests `peer` should send next for filter headers, by checkpoints. Empty once the
+    // headers are synced one batch at a time (see `next_cf_header_message`).
+    pub(crate) fn cf_header_requests(&mut self, peer: PeerId, now: Instant) -> Vec<CfHeaderRequest> {
+        if self.is_cf_headers_synced() {
+            return Vec::new();
+        }
+        if matches!(self.cf_plan, CfPlan::NotStarted) {
+            self.cf_plan = self.start_cf_plan(now);
+        }
+        let filter_type: u8 = self.filter_type.into();
+        match &mut self.cf_plan {
+            CfPlan::NotStarted | CfPlan::Sequential { .. } => Vec::new(),
+            CfPlan::Checkpoints {
+                stop_hash,
+                asked,
+                since,
+                ..
+            } => {
+                if now.duration_since(*since) >= CHECKPOINT_TIMEOUT {
+                    self.dialog.send_warning(crate::Warning::UnexpectedSyncError {
+                        warning: "Peers did not agree on filter checkpoints in time".into(),
+                    });
+                    self.cf_plan = CfPlan::Sequential { started: false };
+                    return Vec::new();
+                }
+                if !asked.insert(peer) {
+                    return Vec::new();
+                }
+                vec![CfHeaderRequest::Checkpoints(GetCFCheckpt {
+                    filter_type,
+                    stop_hash: *stop_hash,
+                })]
+            }
+            CfPlan::Ranges(ranges) => {
+                let mut requests = Vec::new();
+                while let Some((start, stop)) = ranges.assign(peer, now) {
+                    let Some(stop_hash) = self.header_chain.block_hash_at_height(stop) else {
+                        break;
+                    };
+                    requests.push(CfHeaderRequest::Headers(GetCFHeaders {
+                        filter_type,
+                        start_height: start,
+                        stop_hash,
+                    }));
+                }
+                requests
+            }
+        }
+    }
+
+    // Whether the batch-at-a-time sync of filter headers should start now. True once.
+    pub(crate) fn take_sequential_start(&mut self) -> bool {
+        match &mut self.cf_plan {
+            CfPlan::Sequential { started } if !*started => {
+                *started = true;
+                !self.is_cf_headers_synced()
+            }
+            _ => false,
+        }
+    }
+
+    // Filter headers are being synced one batch at a time.
+    pub(crate) fn cf_sequential_running(&self) -> bool {
+        matches!(self.cf_plan, CfPlan::Sequential { started: true })
+    }
+
+    // Filter headers come by checkpoints and ranges rather than one batch at a time.
+    pub(crate) fn uses_cf_ranges(&self) -> bool {
+        matches!(self.cf_plan, CfPlan::Checkpoints { .. } | CfPlan::Ranges(_))
+    }
+
+    fn start_cf_plan(&self, now: Instant) -> CfPlan {
+        let Some(first) = self.lowest_height_missing_cf_header() else {
+            return CfPlan::Sequential { started: false };
+        };
+        let stop = self.header_chain.height() / CHECKPOINT_INTERVAL * CHECKPOINT_INTERVAL;
+        // Too few headers to need ranges.
+        if stop < first + RANGE_CHECKPOINTS * CHECKPOINT_INTERVAL {
+            return CfPlan::Sequential { started: false };
+        }
+        match self.header_chain.block_hash_at_height(stop) {
+            Some(stop_hash) => CfPlan::Checkpoints {
+                stop,
+                stop_hash,
+                first,
+                asked: HashSet::new(),
+                votes: CheckpointVotes::new(self.request_state.agreement_state.required()),
+                since: now,
+            },
+            None => CfPlan::Sequential { started: false },
+        }
+    }
+
+    // The lowest height whose filter header is neither known nor assumed.
+    fn lowest_height_missing_cf_header(&self) -> Option<u32> {
+        self.header_chain
+            .iter_data()
+            .filter(|node| node.filter_commitment.is_none() && !node.cf_header_assumed)
+            .map(|node| node.height)
+            .min()
+    }
+
+    // Handle the filter checkpoints of `peer`.
+    pub(crate) fn sync_cf_checkpoints(&mut self, peer: PeerId, checkpoints: CFCheckpt) {
+        let CfPlan::Checkpoints {
+            stop,
+            stop_hash,
+            first,
+            votes,
+            ..
+        } = &mut self.cf_plan
+        else {
+            return;
+        };
+        if checkpoints.stop_hash != *stop_hash
+            || checkpoints.filter_headers.len() as u32 != *stop / CHECKPOINT_INTERVAL
+        {
+            return;
+        }
+        match votes.vote(peer, checkpoints.filter_headers) {
+            Vote::Waiting => (),
+            Vote::Agreed(agreed) => {
+                self.cf_plan = match Ranges::new(agreed, *first) {
+                    Some(ranges) => CfPlan::Ranges(ranges),
+                    None => CfPlan::Sequential { started: false },
+                };
+            }
+            Vote::Conflict => {
+                self.dialog.send_warning(crate::Warning::UnexpectedSyncError {
+                    warning: "Peers sent different filter checkpoints".into(),
+                });
+                self.cf_plan = CfPlan::Sequential { started: false };
+            }
+        }
+    }
+
+    // Handle a range of filter headers from `peer`, requested by checkpoints.
+    pub(crate) fn sync_cf_header_range(&mut self, peer: PeerId, cf_headers: CFHeaders) -> RangeCheck {
+        let CfPlan::Ranges(ranges) = &mut self.cf_plan else {
+            return RangeCheck::Unrequested;
+        };
+        let stop_hash = cf_headers.stop_hash;
+        let Some(stop) = self.header_chain.height_of_hash(stop_hash) else {
+            return RangeCheck::Unrequested;
+        };
+        let mut batch = CFHeaderBatch::new(cf_headers);
+        let (Some(last), Some(start)) = (
+            batch.last_header(),
+            (stop + 1).checked_sub(batch.len()),
+        ) else {
+            return RangeCheck::Unrequested;
+        };
+        let check = ranges.receive(peer, start, stop, *batch.prev_header(), last);
+        if check == RangeCheck::Accepted {
+            let commitments = batch.take_inner();
+            let done = ranges.is_done();
+            self.push_cf_header_batch(CFHeaderBatch::from_commitments(commitments), stop_hash);
+            self.dialog.send_info(Info::CFHeadersAdded(stop));
+            if done {
+                // The headers past the last checkpoint are synced one batch at a time.
+                self.cf_plan = CfPlan::Sequential { started: false };
+            }
+        }
+        check
+    }
+
+    // Release the ranges of filter headers a disconnected peer was downloading.
+    pub(crate) fn forget_cf_peer(&mut self, peer: PeerId) {
+        if let CfPlan::Ranges(ranges) = &mut self.cf_plan {
+            ranges.forget_peer(peer);
+        }
+    }
+}
+
+// How the filter headers are synced.
+#[derive(Debug)]
+enum CfPlan {
+    NotStarted,
+    // Asking every peer for checkpoints up to `stop`.
+    Checkpoints {
+        stop: u32,
+        stop_hash: BlockHash,
+        // The lowest height that needs a filter header.
+        first: u32,
+        asked: HashSet<PeerId>,
+        votes: CheckpointVotes,
+        since: Instant,
+    },
+    // Downloading ranges between agreed checkpoints.
+    Ranges(Ranges),
+    // One batch at a time, agreed by every required peer.
+    Sequential { started: bool },
+}
+
+/// A request for filter headers, by checkpoints.
+#[derive(Debug, Clone)]
+pub(crate) enum CfHeaderRequest {
+    Checkpoints(GetCFCheckpt),
+    Headers(GetCFHeaders),
 }
 
 #[cfg(test)]

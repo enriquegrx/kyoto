@@ -2,6 +2,7 @@
 //!
 //! Notably, [`checkpoints`] contains known Bitcoin block hashes and heights with significant work, so Kyoto nodes do not have to sync from genesis.
 pub(crate) mod batches;
+pub(crate) mod cf_ranges;
 pub(crate) mod race;
 pub(crate) mod block_queue;
 #[allow(clippy::module_inception)]
@@ -160,6 +161,10 @@ impl FilterHeaderAgreements {
     pub(crate) fn enough_agree(&self, peers: &[PeerId]) -> bool {
         peers.len() >= self.required as usize
     }
+
+    pub(crate) fn required(&self) -> usize {
+        self.required as usize
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -211,6 +216,20 @@ impl CFHeaderBatch {
 
     fn take_inner(&mut self) -> Vec<FilterCommitment> {
         core::mem::take(&mut self.inner)
+    }
+
+    // The filter header of the last block in the batch.
+    fn last_header(&self) -> Option<FilterHeader> {
+        self.inner.last().map(|commitment| commitment.header)
+    }
+
+    // A batch of commitments already checked, to store them.
+    fn from_commitments(inner: Vec<FilterCommitment>) -> Self {
+        Self {
+            inner,
+            prev_filter_header: FilterHeader::all_zeros(),
+            stop_hash: BlockHash::all_zeros(),
+        }
     }
 }
 

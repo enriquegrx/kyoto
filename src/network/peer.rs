@@ -259,6 +259,15 @@ impl Peer {
                     .await?;
                 Ok(())
             }
+            ReaderMessage::FilterCheckpoints(checkpoints) => {
+                self.main_thread_sender
+                    .send(PeerThreadMessage {
+                        nonce: self.nonce,
+                        message: PeerMessage::FilterCheckpoints(checkpoints),
+                    })
+                    .await?;
+                Ok(())
+            }
             ReaderMessage::Filter(filter) => {
                 self.message_state
                     .filter_rate
@@ -450,6 +459,10 @@ impl Peer {
             }
             MainThreadMessage::GetFilterHeaders(config) => {
                 let message = message_generator.serialize(NetworkMessage::GetCFHeaders(config));
+                self.write_bytes(writer, message).await?;
+            }
+            MainThreadMessage::GetFilterCheckpoints(config) => {
+                let message = message_generator.serialize(NetworkMessage::GetCFCheckpt(config));
                 self.write_bytes(writer, message).await?;
             }
             MainThreadMessage::GetFilters(config) => {

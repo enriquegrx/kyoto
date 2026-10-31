@@ -1166,3 +1166,47 @@ async fn inv_fallback_after_burst_mine() {
     requester.shutdown().unwrap();
     rpc.stop().unwrap();
 }
+
+// With more than two checkpoints of headers, filter headers come in ranges checked against
+// the checkpoints the peer sent, and the sync ends at the same tip.
+#[tokio::test]
+async fn filter_headers_by_checkpoints() {
+    setup_debug_output();
+    let (bitcoind, socket_addr) = start_bitcoind(true).unwrap();
+    let rpc = &bitcoind.client;
+    let miner = rpc.new_address().unwrap();
+    mine_blocks(rpc, &miner, 4_500, 5).await;
+    let best = best_hash(rpc);
+    let tempdir = tempfile::TempDir::new().unwrap().path().to_owned();
+    let (node, client) = new_node(
+        socket_addr,
+        tempdir,
+        ChainState::Checkpoint(HashCheckpoint::from_genesis(bitcoin::Network::Regtest)),
+    );
+    tokio::task::spawn(async move { node.run().await });
+    let Client {
+        requester,
+        info_rx,
+        mut warn_rx,
+        event_rx: mut channel,
+    } = client;
+    tokio::task::spawn(async move { let mut info_rx = info_rx; while info_rx.recv().await.is_some() {} });
+    let warnings = tokio::task::spawn(async move {
+        let mut seen = Vec::new();
+        while let Some(warning) = warn_rx.recv().await {
+            seen.push(warning.to_string());
+        }
+        seen
+    });
+    tokio::time::timeout(Duration::from_secs(120), sync_assert(&best, &mut channel))
+        .await
+        .expect("the node did not sync");
+    requester.shutdown().unwrap();
+    let warnings = warnings.await.unwrap();
+    // A fallback to one batch at a time warns about the checkpoints.
+    assert!(
+        !warnings.iter().any(|w| w.contains("checkpoints")),
+        "{warnings:?}"
+    );
+    rpc.stop().unwrap();
+}

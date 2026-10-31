@@ -27,7 +27,8 @@ use tokio::{
 use crate::{
     chain::{
         block_queue::{BlockQueue, ProcessBlockResponse},
-        chain::Chain,
+        cf_ranges::RangeCheck,
+        chain::{CfHeaderRequest, Chain},
         checkpoints::HashCheckpoint,
         race::{Outcome, Race},
         CFHeaderChanges, ChainState, FilterCheck, HeaderSyncEffect, IndexedHeader,
@@ -160,6 +161,8 @@ impl Node {
             self.advance_state(&mut last_block);
             // Give a batch of filters to every peer that is not downloading one
             self.request_filters();
+            // Ask peers for filter checkpoints and ranges of filter headers
+            self.request_cf_headers();
             // Connect to more peers if we need them and remove old connections
             self.dispatch().await?;
             // If there are blocks we need in the queue, we should request them of a random peer
@@ -189,6 +192,10 @@ impl Node {
                                         }
                                         None => continue,
                                     }
+                                }
+                                PeerMessage::FilterCheckpoints(checkpoints) => {
+                                    crate::debug!(format!("[{}]: filter checkpoints", peer_thread.nonce));
+                                    self.chain.sync_cf_checkpoints(peer_thread.nonce, checkpoints);
                                 }
                                 PeerMessage::FilterHeaders(cf_headers) => {
                                     crate::debug!(format!("[{}]: filter headers", peer_thread.nonce));
@@ -454,6 +461,10 @@ impl Node {
             return None;
         }
         if !self.chain.is_cf_headers_synced() {
+            // Checkpoints and ranges are requested from the main loop.
+            if !self.chain.cf_sequential_running() {
+                return None;
+            }
             return Some(MainThreadMessage::GetFilterHeaders(
                 self.chain.next_cf_header_message(),
             ));
@@ -540,6 +551,37 @@ impl Node {
         }
     }
 
+    // While filter headers are missing, every peer is asked for checkpoints once, then for
+    // ranges of headers between them. Without agreed checkpoints, the headers are synced one
+    // batch at a time by every peer.
+    fn request_cf_headers(&mut self) {
+        if self.state != NodeState::HeadersSynced || self.headers_only_sync {
+            return;
+        }
+        let now = Instant::now();
+        let live = self.peer_map.live_ids();
+        let peers: Vec<PeerId> = self
+            .filter_peers
+            .iter()
+            .filter(|peer| live.contains(peer))
+            .copied()
+            .collect();
+        for peer in peers {
+            for request in self.chain.cf_header_requests(peer, now) {
+                let message = match request {
+                    CfHeaderRequest::Checkpoints(get) => MainThreadMessage::GetFilterCheckpoints(get),
+                    CfHeaderRequest::Headers(get) => MainThreadMessage::GetFilterHeaders(get),
+                };
+                self.peer_map.send_message(peer, message);
+            }
+        }
+        if self.chain.take_sequential_start() {
+            self.peer_map.broadcast(MainThreadMessage::GetFilterHeaders(
+                self.chain.next_cf_header_message(),
+            ));
+        }
+    }
+
     // Every peer the race allows downloads its own batch of filters. Peers that disconnected
     // release theirs.
     fn request_filters(&mut self) {
@@ -553,6 +595,7 @@ impl Node {
         for peer in gone {
             self.filter_peers.remove(&peer);
             self.chain.forget_filter_peer(peer);
+            self.chain.forget_cf_peer(peer);
             self.batch_started.remove(&peer);
             let outcomes = self.race.forget(peer);
             self.apply_race(outcomes);
@@ -674,6 +717,18 @@ impl Node {
         peer_id: PeerId,
         cf_headers: CFHeaders,
     ) -> Option<MainThreadMessage> {
+        if self.chain.uses_cf_ranges() {
+            return match self.chain.sync_cf_header_range(peer_id, cf_headers) {
+                RangeCheck::Accepted | RangeCheck::Unrequested => None,
+                RangeCheck::Invalid => {
+                    self.dialog.send_warning(Warning::UnexpectedSyncError {
+                        warning: "Filter headers do not match the agreed checkpoints".into(),
+                    });
+                    self.peer_map.ban(peer_id).await;
+                    Some(MainThreadMessage::Disconnect)
+                }
+            };
+        }
         match self.chain.sync_cf_headers(peer_id, cf_headers) {
             Ok(potential_message) => match potential_message {
                 CFHeaderChanges::AddedToQueue => None,
@@ -830,10 +885,9 @@ impl Node {
                     self.chain.header_chain.assume_checked_to(height);
                 }
                 if !self.chain.is_cf_headers_synced() {
+                    // `request_cf_headers` asks for checkpoints and ranges.
                     self.state = NodeState::HeadersSynced;
-                    Some(MainThreadMessage::GetFilterHeaders(
-                        self.chain.next_cf_header_message(),
-                    ))
+                    None
                 } else {
                     // `request_filters` gives each peer a batch.
                     self.state = NodeState::FilterHeadersSynced;
