@@ -1,4 +1,8 @@
-use std::{collections::HashSet, sync::Arc, time::Duration};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use bitcoin::{
     block::Header,
@@ -25,6 +29,7 @@ use crate::{
         block_queue::{BlockQueue, ProcessBlockResponse},
         chain::Chain,
         checkpoints::HashCheckpoint,
+        speed::PeerSpeeds,
         CFHeaderChanges, ChainState, FilterCheck, HeaderSyncEffect, IndexedHeader,
     },
     error::FetchBlockError,
@@ -62,6 +67,10 @@ pub struct Node {
     headers_only_sync: bool,
     // Peers that completed the handshake and may be asked for filters.
     filter_peers: HashSet<PeerId>,
+    // When each peer was asked for the batch it is downloading.
+    batch_started: HashMap<PeerId, (Instant, u32)>,
+    // How fast each peer serves filters.
+    peer_speeds: PeerSpeeds,
 }
 
 impl Node {
@@ -124,6 +133,8 @@ impl Node {
                 peer_recv: mrx,
                 headers_only_sync,
                 filter_peers: HashSet::new(),
+                batch_started: HashMap::new(),
+                peer_speeds: PeerSpeeds::default(),
             },
             client,
         )
@@ -437,12 +448,48 @@ impl Node {
                 self.chain.next_cf_header_message(),
             ));
         } else if !self.chain.is_filters_synced() && !self.chain.is_requesting_filters(peer) {
-            return self
-                .chain
-                .next_filter_message(peer)
-                .map(MainThreadMessage::GetFilters);
+            return self.filters_for(peer);
         }
         None
+    }
+
+    // The batch of filters `peer` should request next, timed to measure the peer's speed.
+    fn filters_for(&mut self, peer: PeerId) -> Option<MainThreadMessage> {
+        let message = self.chain.next_filter_message(peer)?;
+        let filters = self.chain.filter_batch_len(peer).unwrap_or_default();
+        // A batch still timed here was finished by a peer that helped with it: this peer took
+        // at least this long for it.
+        if let Some((started, unfinished)) =
+            self.batch_started.insert(peer, (Instant::now(), filters))
+        {
+            self.peer_speeds
+                .record(peer, unfinished, started.elapsed());
+        }
+        Some(MainThreadMessage::GetFilters(message))
+    }
+
+    // Record how fast `peer` served the batch it just finished, and drop the slowest peer if
+    // it is far behind the fastest one. Returns the dropped peer.
+    fn batch_finished(&mut self, peer: PeerId) -> Option<PeerId> {
+        let (started, filters) = self.batch_started.remove(&peer)?;
+        let rate = self.peer_speeds.record(peer, filters, started.elapsed())?;
+        if let Some(addr) = self.peer_map.address_of(peer) {
+            self.dialog.send_info(Info::PeerSpeed {
+                peer: addr,
+                filters_per_second: rate as u32,
+            });
+        }
+        let slow = self.peer_speeds.too_slow()?;
+        if let Some(addr) = self.peer_map.address_of(slow) {
+            self.dialog.send_info(Info::SlowPeerDropped {
+                peer: addr,
+                filters_per_second: self.peer_speeds.rate_of(slow).unwrap_or_default() as u32,
+            });
+        }
+        // Stop comparing it now: the batch it holds is released once its connection is gone.
+        self.peer_speeds.forget(slow);
+        self.peer_map.send_message(slow, MainThreadMessage::Disconnect);
+        Some(slow)
     }
 
     // Every peer downloads its own batch of filters. Peers that disconnected release theirs.
@@ -457,6 +504,8 @@ impl Node {
         for peer in gone {
             self.filter_peers.remove(&peer);
             self.chain.forget_filter_peer(peer);
+            self.batch_started.remove(&peer);
+            self.peer_speeds.forget(peer);
         }
         if self.state != NodeState::FilterHeadersSynced {
             return;
@@ -466,9 +515,8 @@ impl Node {
             if self.chain.is_requesting_filters(peer) {
                 continue;
             }
-            if let Some(message) = self.chain.next_filter_message(peer) {
-                self.peer_map
-                    .send_message(peer, MainThreadMessage::GetFilters(message));
+            if let Some(message) = self.filters_for(peer) {
+                self.peer_map.send_message(peer, message);
             }
         }
     }
@@ -604,11 +652,14 @@ impl Node {
         match self.chain.sync_filter(peer_id, filter) {
             Ok(potential_message) => {
                 let FilterCheck { was_last_in_batch } = potential_message;
-                if was_last_in_batch && !self.chain.is_filters_synced() {
-                    return self
-                        .chain
-                        .next_filter_message(peer_id)
-                        .map(MainThreadMessage::GetFilters);
+                if !was_last_in_batch {
+                    return None;
+                }
+                if self.batch_finished(peer_id) == Some(peer_id) {
+                    return None;
+                }
+                if !self.chain.is_filters_synced() {
+                    return self.filters_for(peer_id);
                 }
                 None
             }
@@ -717,6 +768,8 @@ impl Node {
             _ => {
                 self.headers_only_sync = false;
                 self.chain.clear_filters();
+                // The batches being timed are gone.
+                self.batch_started.clear();
                 if let Some(height) = height_opt {
                     self.chain.header_chain.assume_checked_to(height);
                 }

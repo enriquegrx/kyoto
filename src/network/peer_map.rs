@@ -284,6 +284,12 @@ impl PeerMap {
             .unwrap_or(FeeRate::BROADCAST_MIN)
     }
 
+    pub fn address_of(&self, nonce: PeerId) -> Option<AddrV2> {
+        self.map
+            .get(&nonce)
+            .map(|peer| peer.record.network_addr().0)
+    }
+
     pub fn peer_info(&self) -> Vec<(AddrV2, ServiceFlags)> {
         self.map
             .values()

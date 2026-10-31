@@ -27,6 +27,22 @@ pub enum Info {
     FilterAdded(u32),
     /// A requested block has been received and is being processed.
     BlockReceived(BlockHash),
+    /// A peer finished a batch of compact filters. The rate is a moving average over its
+    /// batches.
+    PeerSpeed {
+        /// The peer's address.
+        peer: AddrV2,
+        /// Filters per second the peer serves.
+        filters_per_second: u32,
+    },
+    /// A peer served compact filters at less than half the rate of the fastest peer, so it
+    /// was disconnected and another one will be dialed.
+    SlowPeerDropped {
+        /// The peer's address.
+        peer: AddrV2,
+        /// Filters per second the peer served.
+        filters_per_second: u32,
+    },
 }
 
 impl core::fmt::Display for Info {
@@ -38,6 +54,17 @@ impl core::fmt::Display for Info {
             Info::CFHeadersAdded(height) => write!(f, "Filter headers added to height {height}"),
             Info::FilterAdded(height) => write!(f, "Filter added at height {height}"),
             Info::BlockReceived(hash) => write!(f, "Received block {hash}"),
+            Info::PeerSpeed {
+                peer,
+                filters_per_second,
+            } => write!(f, "Peer {peer:?} serves {filters_per_second} filters/s"),
+            Info::SlowPeerDropped {
+                peer,
+                filters_per_second,
+            } => write!(
+                f,
+                "Dropped peer {peer:?}: {filters_per_second} filters/s, too slow"
+            ),
         }
     }
 }

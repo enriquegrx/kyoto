@@ -404,6 +404,13 @@ impl Chain {
         self.filter_batches.batch_of(peer).is_some()
     }
 
+    // How many filters are in the batch `peer` is downloading.
+    pub(crate) fn filter_batch_len(&self, peer: PeerId) -> Option<u32> {
+        self.filter_batches
+            .batch_of(peer)
+            .map(|batch| batch.stop - batch.start + 1)
+    }
+
     // Release the filters a disconnected peer was downloading.
     pub(crate) fn forget_filter_peer(&mut self, peer: PeerId) {
         self.filter_batches.forget_peer(peer);
