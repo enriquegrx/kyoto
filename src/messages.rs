@@ -27,20 +27,36 @@ pub enum Info {
     FilterAdded(u32),
     /// A requested block has been received and is being processed.
     BlockReceived(BlockHash),
-    /// A peer finished a batch of compact filters. The rate is a moving average over its
-    /// batches.
+    /// A peer finished a batch of compact filters, at this rate.
     PeerSpeed {
         /// The peer's address.
         peer: AddrV2,
         /// Filters per second the peer serves.
         filters_per_second: u32,
     },
-    /// A peer served compact filters at less than half the rate of the fastest peer, so it
-    /// was disconnected and another one will be dialed.
+    /// A peer finished its trial in the race for filters slower than the fastest one, so it was
+    /// disconnected to try another one.
     SlowPeerDropped {
         /// The peer's address.
         peer: AddrV2,
         /// Filters per second the peer served.
+        filters_per_second: u32,
+    },
+    /// The race for filters is over: the fastest peer downloads every remaining filter, and
+    /// the others are kept as backups.
+    RaceSettled {
+        /// The fastest peer.
+        principal: AddrV2,
+        /// Filters per second it served in its trial.
+        filters_per_second: u32,
+        /// The other peers tried, fastest first, with their rates.
+        backups: Vec<(AddrV2, u32)>,
+    },
+    /// A backup took over the download of filters.
+    PrincipalChanged {
+        /// The new principal.
+        peer: AddrV2,
+        /// Filters per second it served in its trial.
         filters_per_second: u32,
     },
 }
@@ -65,6 +81,19 @@ impl core::fmt::Display for Info {
                 f,
                 "Dropped peer {peer:?}: {filters_per_second} filters/s, too slow"
             ),
+            Info::RaceSettled {
+                principal,
+                filters_per_second,
+                backups,
+            } => write!(
+                f,
+                "Peer {principal:?} downloads the filters at {filters_per_second} filters/s, {} backups",
+                backups.len()
+            ),
+            Info::PrincipalChanged {
+                peer,
+                filters_per_second,
+            } => write!(f, "Peer {peer:?} takes over the filters ({filters_per_second} filters/s)"),
         }
     }
 }

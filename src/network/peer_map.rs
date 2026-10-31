@@ -111,6 +111,9 @@ pub(crate) struct PeerMap {
     retry_delay: Duration,
     dialog: Arc<Dialog>,
     timeout_config: PeerTimeoutConfig,
+    // Peers from the address book not to dial again, such as the ones already tried in a race
+    // for filters. Configured peers are always dialed.
+    excluded: HashSet<AddrV2>,
 }
 
 impl PeerMap {
@@ -142,6 +145,7 @@ impl PeerMap {
             whitelist,
             next_retry: None,
             retry_delay: MIN_RETRY_DELAY,
+            excluded: HashSet::new(),
             dialog,
             timeout_config,
         }
@@ -167,6 +171,23 @@ impl PeerMap {
             .filter(|(_, peer)| !peer.handle.is_finished())
             .map(|(id, _)| *id)
             .collect()
+    }
+
+    // Do not dial `addr` again.
+    pub fn exclude(&mut self, addr: AddrV2) {
+        self.excluded.insert(addr);
+    }
+
+    // Dial excluded peers again.
+    pub fn clear_exclusions(&mut self) {
+        self.excluded.clear();
+    }
+
+    // Dial `addr` next, even if it was excluded.
+    pub fn redial(&mut self, addr: AddrV2, port: u16) {
+        self.excluded.remove(&addr);
+        self.whitelist
+            .push(TrustedPeer::new(addr, Some(port), ServiceFlags::NONE));
     }
 
     // Add a new trusted peer to the whitelist
@@ -285,9 +306,11 @@ impl PeerMap {
     }
 
     pub fn address_of(&self, nonce: PeerId) -> Option<AddrV2> {
-        self.map
-            .get(&nonce)
-            .map(|peer| peer.record.network_addr().0)
+        self.address_and_port_of(nonce).map(|(addr, _)| addr)
+    }
+
+    pub fn address_and_port_of(&self, nonce: PeerId) -> Option<(AddrV2, u16)> {
+        self.map.get(&nonce).map(|peer| peer.record.network_addr())
     }
 
     pub fn peer_info(&self) -> Vec<(AddrV2, ServiceFlags)> {
@@ -435,7 +458,9 @@ impl PeerMap {
         let connected = self.connected();
         for _ in 0..MAX_SELECT_ATTEMPTS {
             let record = db_lock.select()?;
-            if !connected.contains(&record.network_addr()) {
+            if !connected.contains(&record.network_addr())
+                && !self.excluded.contains(&record.network_addr().0)
+            {
                 return Some(record);
             }
         }

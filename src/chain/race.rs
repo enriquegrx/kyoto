@@ -1,0 +1,439 @@
+//! A race between peers for the compact filters of a long sync.
+//!
+//! The first batches go to every connected peer as a trial: each peer is timed over
+//! [`TRIAL_BATCHES`] batches, or until [`TRIAL_TIMEOUT`]. While fewer than [`RACE_PEERS`]
+//! peers were tried, measured peers other than the fastest are disconnected to make room for
+//! new ones. Once enough peers were tried, or after [`RACE_TIMEOUT`], the race settles: the
+//! fastest connected peer downloads every remaining filter on its own, and the others are kept
+//! as backups, ranked from fastest to slowest.
+use std::collections::HashMap;
+use std::time::{Duration, Instant};
+
+use bitcoin::p2p::address::AddrV2;
+
+use crate::network::PeerId;
+
+/// Peers to try before settling.
+pub(crate) const RACE_PEERS: usize = 6;
+/// Batches a peer downloads in its trial.
+pub(crate) const TRIAL_BATCHES: u32 = 2;
+/// A trial ends after this long, finished or not.
+pub(crate) const TRIAL_TIMEOUT: Duration = Duration::from_secs(15);
+/// The race settles after this long, even with fewer peers tried.
+pub(crate) const RACE_TIMEOUT: Duration = Duration::from_secs(60);
+/// The principal is replaced by a backup that was this many times faster in its trial.
+pub(crate) const SWAP_FACTOR: f64 = 2.0;
+// Weight of the newest batch in the principal's moving average.
+const WEIGHT: f64 = 0.3;
+
+/// A peer's address and port.
+pub(crate) type Address = (AddrV2, u16);
+
+/// A peer whose speed was measured.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Measured {
+    pub(crate) peer: PeerId,
+    pub(crate) address: Address,
+    pub(crate) filters_per_second: f64,
+    pub(crate) connected: bool,
+}
+
+/// What the node should do after a change in the race.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum Outcome {
+    /// Disconnect a measured peer to make room for a new one.
+    Drop(Measured),
+    /// The race is over.
+    Settled {
+        principal: Measured,
+        backups: Vec<Measured>,
+    },
+    /// A backup takes over from the principal.
+    Principal(Measured),
+    /// No ranked peer is connected: dial this one again.
+    Redial(Address),
+}
+
+#[derive(Debug)]
+struct Trial {
+    address: Address,
+    started: Instant,
+    batches: u32,
+    filters: u32,
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct Race {
+    began: Option<Instant>,
+    trials: HashMap<PeerId, Trial>,
+    // Measured peers, fastest first.
+    ranking: Vec<Measured>,
+    tried: usize,
+    settled: bool,
+    principal: Option<PeerId>,
+}
+
+impl Race {
+    /// May `peer`, which has no batch in flight, be given one?
+    pub(crate) fn may_request(&self, peer: PeerId) -> bool {
+        if self.settled {
+            return self.principal.is_none_or(|principal| principal == peer);
+        }
+        if self.trials.contains_key(&peer) {
+            return true;
+        }
+        match self.ranking.iter().position(|m| m.peer == peer) {
+            // Until the race settles, the fastest measured peer keeps working.
+            Some(_) => self.fastest_connected().map(|m| m.peer) == Some(peer),
+            // A new peer starts its trial.
+            None => true,
+        }
+    }
+
+    /// `peer` was given a batch. Returns `true` when this starts its trial.
+    pub(crate) fn requested(&mut self, peer: PeerId, address: Address, now: Instant) -> bool {
+        if self.settled {
+            if self.principal.is_none() {
+                self.principal = Some(peer);
+            }
+            return false;
+        }
+        if self.trials.contains_key(&peer) || self.ranking.iter().any(|m| m.peer == peer) {
+            return false;
+        }
+        self.began.get_or_insert(now);
+        self.tried += 1;
+        self.trials.insert(
+            peer,
+            Trial {
+                address,
+                started: now,
+                batches: 0,
+                filters: 0,
+            },
+        );
+        true
+    }
+
+    /// `peer` finished a batch of `filters`. `elapsed` is how long the batch took.
+    pub(crate) fn batch_done(
+        &mut self,
+        peer: PeerId,
+        filters: u32,
+        elapsed: Duration,
+        now: Instant,
+    ) -> Vec<Outcome> {
+        if let Some(trial) = self.trials.get_mut(&peer) {
+            trial.batches += 1;
+            trial.filters += filters;
+            if trial.batches >= TRIAL_BATCHES {
+                return self.measure(peer, now);
+            }
+            return Vec::new();
+        }
+        if !self.settled || self.principal != Some(peer) {
+            return Vec::new();
+        }
+        let rate = filters as f64 / elapsed.as_secs_f64().max(0.001);
+        let Some(entry) = self.ranking.iter_mut().find(|m| m.peer == peer) else {
+            return Vec::new();
+        };
+        entry.filters_per_second = WEIGHT * rate + (1.0 - WEIGHT) * entry.filters_per_second;
+        let current = entry.filters_per_second;
+        let backup = self
+            .ranking
+            .iter()
+            .filter(|m| m.connected && m.peer != peer)
+            .max_by(|a, b| a.filters_per_second.total_cmp(&b.filters_per_second));
+        match backup {
+            Some(backup) if backup.filters_per_second > current * SWAP_FACTOR => {
+                let backup = backup.clone();
+                self.principal = Some(backup.peer);
+                self.sort();
+                vec![Outcome::Principal(backup)]
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    /// End trials that ran out of time and settle the race when it is over.
+    pub(crate) fn tick(&mut self, now: Instant) -> Vec<Outcome> {
+        let late: Vec<PeerId> = self
+            .trials
+            .iter()
+            .filter(|(_, trial)| now.duration_since(trial.started) >= TRIAL_TIMEOUT)
+            .map(|(peer, _)| *peer)
+            .collect();
+        let mut outcomes = Vec::new();
+        for peer in late {
+            outcomes.extend(self.measure(peer, now));
+        }
+        outcomes.extend(self.settle_if_over(now));
+        outcomes
+    }
+
+    /// `peer` disconnected.
+    pub(crate) fn forget(&mut self, peer: PeerId) -> Vec<Outcome> {
+        self.trials.remove(&peer);
+        if let Some(entry) = self.ranking.iter_mut().find(|m| m.peer == peer) {
+            entry.connected = false;
+        }
+        if !self.settled || self.principal != Some(peer) {
+            return Vec::new();
+        }
+        match self.fastest_connected().cloned() {
+            Some(next) => {
+                self.principal = Some(next.peer);
+                vec![Outcome::Principal(next)]
+            }
+            None => {
+                // The next peer that asks for filters takes over.
+                self.principal = None;
+                match self.ranking.iter().find(|m| m.peer != peer) {
+                    Some(best) => vec![Outcome::Redial(best.address.clone())],
+                    None => Vec::new(),
+                }
+            }
+        }
+    }
+
+    /// The principal, once the race settled.
+    pub(crate) fn principal(&self) -> Option<PeerId> {
+        self.principal
+    }
+
+    fn measure(&mut self, peer: PeerId, now: Instant) -> Vec<Outcome> {
+        let Some(trial) = self.trials.remove(&peer) else {
+            return Vec::new();
+        };
+        let elapsed = now.duration_since(trial.started).as_secs_f64().max(0.001);
+        self.ranking.push(Measured {
+            peer,
+            address: trial.address,
+            filters_per_second: trial.filters as f64 / elapsed,
+            connected: true,
+        });
+        self.sort();
+        let mut outcomes = Vec::new();
+        if self.tried < RACE_PEERS {
+            // Make room for new peers: only the fastest measured peer stays.
+            let fastest = self.fastest_connected().map(|m| m.peer);
+            for entry in self.ranking.iter_mut() {
+                if entry.connected && Some(entry.peer) != fastest {
+                    entry.connected = false;
+                    outcomes.push(Outcome::Drop(entry.clone()));
+                }
+            }
+        }
+        outcomes.extend(self.settle_if_over(now));
+        outcomes
+    }
+
+    fn settle_if_over(&mut self, now: Instant) -> Vec<Outcome> {
+        let Some(began) = self.began else {
+            return Vec::new();
+        };
+        if self.settled || !self.trials.is_empty() {
+            return Vec::new();
+        }
+        if self.tried < RACE_PEERS && now.duration_since(began) < RACE_TIMEOUT {
+            return Vec::new();
+        }
+        let Some(principal) = self.fastest_connected().cloned() else {
+            return Vec::new();
+        };
+        self.settled = true;
+        self.principal = Some(principal.peer);
+        let backups = self
+            .ranking
+            .iter()
+            .filter(|m| m.peer != principal.peer)
+            .cloned()
+            .collect();
+        vec![Outcome::Settled { principal, backups }]
+    }
+
+    fn fastest_connected(&self) -> Option<&Measured> {
+        self.ranking.iter().find(|m| m.connected)
+    }
+
+    fn sort(&mut self) {
+        self.ranking
+            .sort_by(|a, b| b.filters_per_second.total_cmp(&a.filters_per_second));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::Ipv4Addr;
+
+    use super::*;
+
+    fn address(n: u8) -> Address {
+        (AddrV2::Ipv4(Ipv4Addr::new(10, 0, 0, n)), 8333)
+    }
+
+    // Start `peer`'s trial at `at` and finish it after `secs`, 1,000 filters per batch.
+    fn trial(race: &mut Race, peer: u32, at: Instant, secs: u64) -> Vec<Outcome> {
+        assert!(race.requested(peer.into(), address(peer as u8), at));
+        let mut outcomes = Vec::new();
+        for _ in 0..TRIAL_BATCHES {
+            outcomes = race.batch_done(
+                peer.into(),
+                1000,
+                Duration::from_secs(secs),
+                at + Duration::from_secs(secs),
+            );
+        }
+        outcomes
+    }
+
+    fn dropped(outcomes: &[Outcome]) -> Vec<PeerId> {
+        outcomes
+            .iter()
+            .filter_map(|o| match o {
+                Outcome::Drop(m) => Some(m.peer),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_trial_measures_filters_per_second() {
+        let mut race = Race::default();
+        let now = Instant::now();
+        trial(&mut race, 1, now, 4);
+        // 2,000 filters in 4 seconds.
+        assert_eq!(race.ranking[0].filters_per_second, 500.0);
+    }
+
+    #[test]
+    fn slower_measured_peers_make_room_for_new_ones() {
+        let mut race = Race::default();
+        let now = Instant::now();
+        trial(&mut race, 1, now, 2);
+        let outcomes = trial(&mut race, 2, now, 8);
+        assert_eq!(dropped(&outcomes), vec![PeerId::from(2)]);
+        // The fastest keeps working, the dropped one gets nothing more.
+        assert!(race.may_request(1.into()));
+        assert!(!race.may_request(2.into()));
+        // A faster newcomer pushes out the previous fastest.
+        let outcomes = trial(&mut race, 3, now, 1);
+        assert_eq!(dropped(&outcomes), vec![PeerId::from(1)]);
+    }
+
+    #[test]
+    fn the_race_settles_after_six_peers_with_backups_ranked() {
+        let mut race = Race::default();
+        let now = Instant::now();
+        let secs = [5, 3, 9, 1, 7, 2];
+        let mut outcomes = Vec::new();
+        for (i, s) in secs.iter().enumerate() {
+            outcomes = trial(&mut race, i as u32 + 1, now, *s);
+        }
+        let Some(Outcome::Settled { principal, backups }) = outcomes.last() else {
+            panic!("not settled: {outcomes:?}");
+        };
+        assert_eq!(principal.peer, PeerId::from(4));
+        let order: Vec<PeerId> = backups.iter().map(|m| m.peer).collect();
+        assert_eq!(order, [6, 2, 1, 5, 3].map(PeerId::from).to_vec());
+        assert_eq!(race.principal(), Some(4.into()));
+        assert!(race.may_request(4.into()));
+        assert!(!race.may_request(6.into()));
+    }
+
+    #[test]
+    fn a_trial_that_takes_too_long_ends_with_what_it_served() {
+        let mut race = Race::default();
+        let now = Instant::now();
+        race.requested(1.into(), address(1), now);
+        race.batch_done(1.into(), 1000, Duration::from_secs(14), now + Duration::from_secs(14));
+        assert!(race.tick(now + TRIAL_TIMEOUT - Duration::from_secs(1)).is_empty());
+        race.tick(now + TRIAL_TIMEOUT);
+        assert!(race.trials.is_empty());
+        assert_eq!(race.ranking[0].filters_per_second, 1000.0 / 15.0);
+    }
+
+    #[test]
+    fn the_race_settles_after_its_timeout_with_fewer_peers() {
+        let mut race = Race::default();
+        let now = Instant::now();
+        trial(&mut race, 1, now, 2);
+        assert!(race.tick(now + RACE_TIMEOUT - Duration::from_secs(1)).is_empty());
+        let outcomes = race.tick(now + RACE_TIMEOUT);
+        assert!(matches!(outcomes.as_slice(), [Outcome::Settled { principal, .. }] if principal.peer == 1.into()));
+    }
+
+    #[test]
+    fn the_race_waits_for_running_trials() {
+        let mut race = Race::default();
+        let now = Instant::now();
+        trial(&mut race, 1, now, 2);
+        race.requested(2.into(), address(2), now + RACE_TIMEOUT);
+        assert!(race.tick(now + RACE_TIMEOUT).is_empty());
+    }
+
+    fn settled_race() -> Race {
+        let mut race = Race::default();
+        let now = Instant::now();
+        for (i, s) in [9, 9, 9].iter().enumerate() {
+            trial(&mut race, i as u32 + 1, now, *s);
+        }
+        // Peers 4, 5 and 6 run their trials at once, as three connections do, so they are all
+        // still connected when the sixth trial ends.
+        for peer in 4..=6 {
+            race.requested(peer.into(), address(peer as u8), now);
+        }
+        for (peer, s) in [(4, 1), (5, 2), (6, 4)] {
+            for _ in 0..TRIAL_BATCHES {
+                race.batch_done(
+                    peer.into(),
+                    1000,
+                    Duration::from_secs(s),
+                    now + Duration::from_secs(s),
+                );
+            }
+        }
+        assert_eq!(race.principal(), Some(4.into()));
+        race
+    }
+
+    #[test]
+    fn the_next_backup_takes_over_when_the_principal_leaves() {
+        let mut race = settled_race();
+        let outcomes = race.forget(4.into());
+        assert!(matches!(outcomes.as_slice(), [Outcome::Principal(m)] if m.peer == 5.into()));
+        assert!(race.may_request(5.into()));
+    }
+
+    #[test]
+    fn a_backup_takes_over_from_a_principal_that_slowed_down() {
+        let mut race = settled_race();
+        let now = Instant::now();
+        // Peer 4 measured 2,000/s and peer 5 1,000/s. A few slow batches bring 4 below 500/s.
+        let mut outcomes = Vec::new();
+        for _ in 0..10 {
+            outcomes = race.batch_done(4.into(), 1000, Duration::from_secs(20), now);
+            if !outcomes.is_empty() {
+                break;
+            }
+        }
+        assert!(matches!(outcomes.as_slice(), [Outcome::Principal(m)] if m.peer == 5.into()));
+        assert_eq!(race.principal(), Some(5.into()));
+    }
+
+    #[test]
+    fn with_no_backup_connected_the_best_one_is_dialed_again() {
+        let mut race = settled_race();
+        race.forget(1.into());
+        race.forget(5.into());
+        race.forget(6.into());
+        let outcomes = race.forget(4.into());
+        // Peer 4 itself just left; the best of the rest is peer 5.
+        assert_eq!(outcomes, vec![Outcome::Redial(address(5))]);
+        // Meanwhile any peer that asks becomes the principal.
+        assert!(race.may_request(9.into()));
+        race.requested(9.into(), address(9), Instant::now());
+        assert_eq!(race.principal(), Some(9.into()));
+    }
+}
