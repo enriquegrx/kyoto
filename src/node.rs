@@ -762,6 +762,7 @@ impl Node {
     ) -> Option<MainThreadMessage> {
         match self.chain.sync_filter(peer_id, filter) {
             Ok(potential_message) => {
+                self.race.filters_received(peer_id, 1);
                 let FilterCheck { was_last_in_batch } = potential_message;
                 if !was_last_in_batch {
                     return None;

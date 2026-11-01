@@ -125,7 +125,6 @@ impl Race {
     ) -> Vec<Outcome> {
         if let Some(trial) = self.trials.get_mut(&peer) {
             trial.batches += 1;
-            trial.filters += filters;
             if trial.batches >= TRIAL_BATCHES {
                 return self.measure(peer, now);
             }
@@ -153,6 +152,14 @@ impl Race {
                 vec![Outcome::Principal(backup)]
             }
             _ => Vec::new(),
+        }
+    }
+
+    /// `peer` delivered `count` filters. A trial counts filters as they arrive, so one that runs
+    /// out of time is measured by what it served, not only by its finished batches.
+    pub(crate) fn filters_received(&mut self, peer: PeerId, count: u32) {
+        if let Some(trial) = self.trials.get_mut(&peer) {
+            trial.filters += count;
         }
     }
 
@@ -278,6 +285,7 @@ mod tests {
         assert!(race.requested(peer.into(), address(peer as u8), at));
         let mut outcomes = Vec::new();
         for _ in 0..TRIAL_BATCHES {
+            race.filters_received(peer.into(), 1000);
             outcomes = race.batch_done(
                 peer.into(),
                 1000,
@@ -347,11 +355,22 @@ mod tests {
         let mut race = Race::default();
         let now = Instant::now();
         race.requested(1.into(), address(1), now);
+        race.filters_received(1.into(), 1000);
         race.batch_done(1.into(), 1000, Duration::from_secs(14), now + Duration::from_secs(14));
         assert!(race.tick(now + TRIAL_TIMEOUT - Duration::from_secs(1)).is_empty());
         race.tick(now + TRIAL_TIMEOUT);
         assert!(race.trials.is_empty());
         assert_eq!(race.ranking[0].filters_per_second, 1000.0 / 15.0);
+    }
+
+    #[test]
+    fn a_trial_without_a_finished_batch_counts_the_filters_it_served() {
+        let mut race = Race::default();
+        let now = Instant::now();
+        race.requested(1.into(), address(1), now);
+        race.filters_received(1.into(), 600);
+        race.tick(now + TRIAL_TIMEOUT);
+        assert_eq!(race.ranking[0].filters_per_second, 600.0 / 15.0);
     }
 
     #[test]
@@ -386,6 +405,7 @@ mod tests {
         }
         for (peer, s) in [(4, 1), (5, 2), (6, 4)] {
             for _ in 0..TRIAL_BATCHES {
+                race.filters_received(peer.into(), 1000);
                 race.batch_done(
                     peer.into(),
                     1000,
