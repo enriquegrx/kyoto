@@ -604,7 +604,9 @@ impl Node {
             // Only a race in progress keeps tried peers out.
             self.peer_map.clear_exclusions();
         }
-        if self.state != NodeState::FilterHeadersSynced {
+        // Filters are requested in any state, up to the last known filter header: a new block
+        // waiting for its filter header must not stop the download below it.
+        if self.headers_only_sync || self.chain.is_filters_synced() {
             return;
         }
         let outcomes = self.race.tick(Instant::now());

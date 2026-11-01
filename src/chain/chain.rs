@@ -399,7 +399,12 @@ impl Chain {
     // batch gets the same batch again.
     pub(crate) fn next_filter_message(&mut self, peer: PeerId) -> Option<GetCFilters> {
         let next = self.next_filter_to_deliver();
-        let tip = self.header_chain.height();
+        // Only filters with a known filter header can be checked: a new block waiting for its
+        // filter header does not hold up the filters below it.
+        let tip = match self.lowest_height_missing_cf_header() {
+            Some(missing) => missing.checked_sub(1)?,
+            None => self.header_chain.height(),
+        };
         let header_chain = &self.header_chain;
         let batch = self
             .filter_batches
@@ -815,6 +820,31 @@ mod tests {
             retry.start_height, original.start_height,
             "a stop-hash response permanently advanced past missing filters"
         );
+    }
+
+    #[test]
+    fn filters_are_requested_up_to_the_last_filter_header_while_a_new_block_waits_for_its_own() {
+        let scenario = load_scenario();
+        let mut chain = new_regtest(base_block(), 1);
+        let headers = scenario.most_work_headers();
+        let (known, new_block) = headers.split_at(headers.len() - 1);
+        chain.sync_chain(known.to_vec()).unwrap();
+        let request = chain.next_cf_header_message();
+        chain
+            .sync_cf_headers(
+                1.into(),
+                CFHeaders {
+                    filter_type: 0,
+                    stop_hash: request.stop_hash,
+                    previous_filter_header: scenario.prev_header(),
+                    filter_hashes: scenario.n_most_work_filter_hashes(known.len()),
+                },
+            )
+            .unwrap();
+        chain.sync_chain(new_block.to_vec()).unwrap();
+        assert!(!chain.is_cf_headers_synced());
+        let batch = chain.next_filter_message(0.into()).unwrap();
+        assert_eq!(batch.stop_hash, known.last().unwrap().block_hash());
     }
 
     #[test]
