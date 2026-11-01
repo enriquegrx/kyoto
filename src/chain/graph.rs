@@ -445,8 +445,12 @@ impl BlockTree {
             .all(|node| node.filter_commitment.is_some() || node.cf_header_assumed)
     }
 
+    // Filters are checked in height order, so the chain is synced once its tip is. Walking the
+    // whole chain here cost a node with hundreds of thousands of headers 0.14 s per call.
     pub(crate) fn filters_synced(&self) -> bool {
-        self.iter_data().all(|node| node.filter_checked)
+        self.headers
+            .get(&self.active_tip.hash)
+            .is_none_or(|node| node.filter_checked)
     }
 
     pub(crate) fn locators(&self) -> Vec<BlockHash> {

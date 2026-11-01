@@ -401,10 +401,7 @@ impl Chain {
         let next = self.next_filter_to_deliver();
         // Only filters with a known filter header can be checked: a new block waiting for its
         // filter header does not hold up the filters below it.
-        let tip = match self.lowest_height_missing_cf_header() {
-            Some(missing) => missing.checked_sub(1)?,
-            None => self.header_chain.height(),
-        };
+        let tip = self.last_contiguous_cf_header()?;
         let header_chain = &self.header_chain;
         let batch = self
             .filter_batches
@@ -545,6 +542,20 @@ impl Chain {
     }
 
     // The lowest height whose filter header is neither known nor assumed.
+    // The highest height with every filter header up to it known. Ranges of filter headers
+    // arrive out of order, so there is none while they download; afterwards the headers are
+    // contiguous and a binary search finds it without walking the chain.
+    fn last_contiguous_cf_header(&self) -> Option<u32> {
+        if matches!(self.cf_plan, CfPlan::Checkpoints { .. } | CfPlan::Ranges(_)) {
+            return None;
+        }
+        self.header_chain
+            .highest_block_node_where(|node| {
+                node.filter_commitment.is_some() || node.cf_header_assumed
+            })
+            .map(|node| node.height)
+    }
+
     fn lowest_height_missing_cf_header(&self) -> Option<u32> {
         self.header_chain
             .iter_data()
