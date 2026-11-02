@@ -366,7 +366,7 @@ impl Node {
         // The race tries its candidates one at a time, next to the fastest peer. A candidate is
         // optional: without one the node goes on with the peers it has.
         if live >= required && live < self.race_candidate_peers() {
-            if let Some(address) = self.peer_map.next_unconnected_peer().await {
+            if let Some(address) = self.peer_map.next_candidate().await {
                 if self.peer_map.dispatch(address).await.is_err() {
                     self.dialog.send_warning(Warning::CouldNotConnect);
                 }

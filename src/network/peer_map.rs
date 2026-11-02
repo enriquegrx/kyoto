@@ -40,6 +40,8 @@ use super::{AddressBook, ConnectionType, MainThreadMessage, PeerThreadMessage};
 const LOCAL_HOST: IpAddr = IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1));
 // Draws from the address book before giving up on finding a peer we are not connected to.
 const MAX_SELECT_ATTEMPTS: usize = 32;
+// Few addresses announce compact filters, so a race candidate is looked for longer.
+const CANDIDATE_SELECT_ATTEMPTS: usize = 512;
 // Wait before retrying the configured peers (`retry_whitelist`), doubled after each
 // retry that does not end in a connection.
 const MIN_RETRY_DELAY: Duration = Duration::from_secs(1);
@@ -500,30 +502,48 @@ impl PeerMap {
         self.retry_delay = (self.retry_delay * 2).min(MAX_RETRY_DELAY);
     }
 
-    // Address and port of every live connection.
-    // The next peer to dial, only when it is not one we are already connected to. A configured
-    // peer is handed out again once every configured one was tried, so it may be connected.
-    pub async fn next_unconnected_peer(&mut self) -> Option<Record> {
-        // Leave a configured peer we are connected to in place, for a caller that wants a second
-        // connection to it, like the gossip listener.
+    // The next peer for the race to try: a configured peer, or else one from the address book
+    // that announces compact filters. Never a peer we are already connected to. Most addresses
+    // in the book serve no filters, and a candidate that cannot serve them only delays the race.
+    pub async fn next_candidate(&mut self) -> Option<Record> {
         if let Some(TrustedPeer {
             address: TrustedPeerInner::Addr(addr),
             port,
             ..
         }) = self.whitelist.last()
         {
+            // Leave a configured peer we are connected to in place, for a caller that wants a
+            // second connection to it, like the gossip listener.
             let port = port.unwrap_or(default_port_from_network(&self.network));
             if self.connected().contains(&(addr.clone(), port)) {
                 return None;
             }
         }
-        let record = self.next_peer().await?;
-        if self.connected().contains(&record.network_addr()) {
+        if !self.whitelist.is_empty() {
+            let record = self.next_peer().await?;
+            if self.connected().contains(&record.network_addr()) {
+                return None;
+            }
+            return Some(record);
+        }
+        if self.whitelist_only {
             return None;
         }
-        Some(record)
+        let connected = self.connected();
+        let db_lock = self.db.lock().await;
+        for _ in 0..CANDIDATE_SELECT_ATTEMPTS {
+            let record = db_lock.select()?;
+            if record.service_flags().has(ServiceFlags::COMPACT_FILTERS)
+                && !connected.contains(&record.network_addr())
+                && !self.excluded.contains(&record.network_addr().0)
+            {
+                return Some(record);
+            }
+        }
+        None
     }
 
+    // Address and port of every live connection.
     fn connected(&self) -> Vec<(AddrV2, u16)> {
         self.map
             .values()
@@ -603,5 +623,70 @@ impl PeerMap {
                 .is_none_or(|peer| peer.handle.is_finished()),
             GossipSubscriptionStatus::Unsubscribed => false,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::Ipv4Addr;
+
+    use bitcoin::p2p::address::AddrV2Message;
+    use tokio::sync::mpsc;
+
+    use super::*;
+
+    fn peer_map(whitelist: Whitelist) -> PeerMap {
+        let (mtx, _) = mpsc::channel(1);
+        let (info_tx, _) = mpsc::channel(1);
+        let (warn_tx, _) = mpsc::channel(1);
+        let (event_tx, _) = mpsc::unbounded_channel();
+        PeerMap::new(
+            mtx,
+            Network::Bitcoin,
+            BlockType::default(),
+            whitelist,
+            false,
+            false,
+            Arc::new(Dialog::new(info_tx, warn_tx, event_tx)),
+            ConnectionType::ClearNet,
+            PeerTimeoutConfig::default(),
+        )
+    }
+
+    fn gossiped(last: u8, services: ServiceFlags) -> AddrV2Message {
+        AddrV2Message {
+            time: 0,
+            services,
+            addr: AddrV2::Ipv4(Ipv4Addr::new(last, 0, 0, 1)),
+            port: 8333,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_race_candidate_announces_compact_filters() {
+        let mut peers = peer_map(Vec::new());
+        let cbf = ServiceFlags::NETWORK | ServiceFlags::COMPACT_FILTERS;
+        let addrs = (1..=20).map(|i| gossiped(i, ServiceFlags::NETWORK)).chain([gossiped(99, cbf)]);
+        peers
+            .db
+            .lock()
+            .await
+            .add_gossiped(addrs, &AddrV2::Ipv4(Ipv4Addr::new(1, 1, 1, 1)));
+        for _ in 0..20 {
+            let candidate = peers.next_candidate().await.expect("a peer with filters");
+            assert!(candidate.service_flags().has(ServiceFlags::COMPACT_FILTERS));
+        }
+    }
+
+    #[tokio::test]
+    async fn without_a_peer_announcing_filters_there_is_no_candidate() {
+        let mut peers = peer_map(Vec::new());
+        let addrs = (1..=5).map(|i| gossiped(i, ServiceFlags::NETWORK));
+        peers
+            .db
+            .lock()
+            .await
+            .add_gossiped(addrs, &AddrV2::Ipv4(Ipv4Addr::new(1, 1, 1, 1)));
+        assert!(peers.next_candidate().await.is_none());
     }
 }
