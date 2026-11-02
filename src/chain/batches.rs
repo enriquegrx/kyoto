@@ -3,8 +3,10 @@
 //! Filters are requested in batches of at most [`FILTER_BATCH_SIZE`] + 1 heights. Every peer
 //! works on its own batch, and the next unassigned batch goes to the first peer that
 //! finishes. Filters that arrive ahead of the next height to deliver wait in a buffer, so
-//! they are still delivered in height order.
-use std::collections::{BTreeMap, HashMap};
+//! they are still delivered in height order. Batches past the lowest one stop being assigned
+//! once their filters, estimated from the size of those received, would exceed
+//! [`BUFFER_BUDGET`]; a slow lowest batch then gets help instead of the buffer growing.
+use std::collections::{btree_map::Entry, BTreeMap, HashMap};
 use std::time::{Duration, Instant};
 
 use bitcoin::{block::Header, BlockHash};
@@ -18,6 +20,8 @@ pub(crate) const FILTER_BATCH_SIZE: u32 = 999;
 pub(crate) const BATCHES_AHEAD: u32 = 8;
 /// After this long, an idle peer also requests the lowest batch, in case its peer is slow.
 pub(crate) const HELP_AFTER: Duration = Duration::from_secs(5);
+/// Bytes of filters past the lowest batch, requested or waiting in the buffer.
+pub(crate) const BUFFER_BUDGET: usize = 64 * 1024 * 1024;
 
 /// A batch of filters requested of one or more peers.
 #[derive(Debug, Clone)]
@@ -53,6 +57,10 @@ pub(crate) struct FilterBatches {
     buffered: BTreeMap<u32, (Header, Filter)>,
     // The first height no batch has been created for.
     assigned_until: Option<u32>,
+    // Bytes of the filters in `buffered`.
+    buffered_bytes: usize,
+    // Running estimate of the size of a filter, 0 until one arrives.
+    filter_bytes: usize,
 }
 
 impl Default for FilterBatches {
@@ -62,6 +70,8 @@ impl Default for FilterBatches {
             in_flight: BTreeMap::new(),
             buffered: BTreeMap::new(),
             assigned_until: None,
+            buffered_bytes: 0,
+            filter_bytes: 0,
         }
     }
 }
@@ -71,6 +81,7 @@ impl FilterBatches {
     pub(crate) fn clear(&mut self) {
         *self = Self {
             batch_size: self.batch_size,
+            filter_bytes: self.filter_bytes,
             ..Self::default()
         };
     }
@@ -115,7 +126,10 @@ impl FilterBatches {
             return Some(batch.clone());
         }
         let start = self.assigned_until.unwrap_or(next_deliver).max(next_deliver);
-        if start <= tip && start < next_deliver + BATCHES_AHEAD * (self.batch_size + 1) {
+        if start <= tip
+            && start < next_deliver + BATCHES_AHEAD * (self.batch_size + 1)
+            && self.fits_ahead()
+        {
             let stop = (start + self.batch_size).min(tip);
             let stop_hash = hash_at(stop)?;
             let batch = Batch {
@@ -167,9 +181,40 @@ impl FilterBatches {
         Received::InOrder { last: false }
     }
 
+    // Would one more batch keep the filters past the lowest batch within the budget? The
+    // lowest batch is delivered as it arrives, so it never waits in memory.
+    fn fits_ahead(&self) -> bool {
+        if self.in_flight.is_empty() {
+            return true;
+        }
+        let remaining: u32 = self
+            .in_flight
+            .values()
+            .skip(1)
+            .map(|batch| {
+                let next = batch.expected.values().min().copied().unwrap_or(batch.start);
+                batch.stop + 1 - next
+            })
+            .sum();
+        let requested = (remaining + self.batch_size + 1) as usize * self.filter_bytes;
+        self.buffered_bytes + requested <= BUFFER_BUDGET
+    }
+
+    /// Update the estimate of the size of a filter with one that arrived.
+    pub(crate) fn note_filter_size(&mut self, bytes: usize) {
+        self.filter_bytes = if self.filter_bytes == 0 {
+            bytes
+        } else {
+            (self.filter_bytes * 7 + bytes) / 8
+        };
+    }
+
     /// Keep a filter that arrived ahead of the next height to deliver.
     pub(crate) fn buffer(&mut self, height: u32, header: Header, filter: Filter) {
-        self.buffered.entry(height).or_insert((header, filter));
+        if let Entry::Vacant(entry) = self.buffered.entry(height) {
+            self.buffered_bytes += filter.size();
+            entry.insert((header, filter));
+        }
     }
 
     /// Is a filter for `height` already waiting in the buffer?
@@ -179,7 +224,9 @@ impl FilterBatches {
 
     /// Take the buffered filter at `height`, to deliver it.
     pub(crate) fn take(&mut self, height: u32) -> Option<(Header, Filter)> {
-        self.buffered.remove(&height)
+        let taken = self.buffered.remove(&height)?;
+        self.buffered_bytes -= taken.1.size();
+        Some(taken)
     }
 
     /// Release every batch of a peer that disconnected, so another peer takes it.
@@ -211,6 +258,12 @@ mod tests {
 
     fn range(batch: &Batch) -> (u32, u32) {
         (batch.start, batch.stop)
+    }
+
+    fn buffer_filter(batches: &mut FilterBatches, height: u32, size: usize) {
+        let header = bitcoin::constants::genesis_block(bitcoin::Network::Bitcoin).header;
+        let filter = Filter::new(vec![0; size], hash(height).unwrap());
+        batches.buffer(height, header, filter);
     }
 
     #[test]
@@ -303,6 +356,42 @@ mod tests {
             batches.receive(idle, height);
         }
         assert_eq!(batches.receive(0.into(), 0), Received::Unrequested);
+    }
+
+    #[test]
+    fn requests_ahead_stop_at_the_memory_budget() {
+        let mut batches = FilterBatches::default();
+        // About 30 MB a batch: two batches ahead fit in the budget, a third does not.
+        let size = BUFFER_BUDGET / 2 / 1000 - 1000;
+        batches.assign(0.into(), 0, 1_000_000, hash).unwrap();
+        batches.note_filter_size(size);
+        assert_eq!(range(&batches.assign(1.into(), 0, 1_000_000, hash).unwrap()), (1000, 1999));
+        assert_eq!(range(&batches.assign(2.into(), 0, 1_000_000, hash).unwrap()), (2000, 2999));
+        assert!(batches.assign(3.into(), 0, 1_000_000, hash).is_none());
+        // The idle peer still helps with the lowest batch once it is slow.
+        batches.age(0, HELP_AFTER);
+        assert_eq!(range(&batches.assign(3.into(), 0, 1_000_000, hash).unwrap()), (0, 999));
+    }
+
+    #[test]
+    fn buffered_filters_count_against_the_budget_until_delivered() {
+        let mut batches = FilterBatches::default();
+        let size = BUFFER_BUDGET / 2 / 1000 - 1000;
+        batches.assign(0.into(), 0, 1_000_000, hash).unwrap();
+        batches.note_filter_size(size);
+        batches.assign(1.into(), 0, 1_000_000, hash).unwrap();
+        // Peer 1 finishes its batch ahead of the lowest one: its filters wait in the buffer.
+        for height in 1000..2000 {
+            batches.receive(1.into(), height);
+            buffer_filter(&mut batches, height, size);
+        }
+        batches.assign(2.into(), 0, 1_000_000, hash).unwrap();
+        assert!(batches.assign(3.into(), 0, 1_000_000, hash).is_none());
+        // Delivering them frees the budget.
+        for height in 1000..2000 {
+            batches.take(height);
+        }
+        assert!(batches.assign(3.into(), 0, 1_000_000, hash).is_some());
     }
 
     #[test]

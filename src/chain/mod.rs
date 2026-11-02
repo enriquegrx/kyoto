@@ -283,6 +283,10 @@ impl Filter {
         self.block_filter
     }
 
+    pub fn size(&self) -> usize {
+        self.block_filter.content.len()
+    }
+
     pub fn contents(self) -> Vec<u8> {
         self.block_filter.content
     }

@@ -355,6 +355,7 @@ impl Chain {
             Received::OutOfOrder => return Err(CFilterSyncError::OutOfOrderFilter),
             Received::InOrder { last } => last,
         };
+        self.filter_batches.note_filter_size(filter.size());
         // Another peer may have sent this filter already.
         if self
             .header_chain
