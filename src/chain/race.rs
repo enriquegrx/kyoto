@@ -5,7 +5,9 @@
 //! peers were tried, measured peers other than the fastest are disconnected to make room for
 //! new ones. Once enough peers were tried, or after [`RACE_TIMEOUT`], the race settles: the
 //! fastest connected peer downloads every remaining filter on its own, and the others are kept
-//! as backups, ranked from fastest to slowest.
+//! as backups, ranked from fastest to slowest. A principal that slows to half the speed it was
+//! chosen at, with no faster backup connected, reopens the race, at most once per
+//! [`REOPEN_AFTER`].
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
@@ -23,6 +25,10 @@ pub(crate) const TRIAL_TIMEOUT: Duration = Duration::from_secs(15);
 pub(crate) const RACE_TIMEOUT: Duration = Duration::from_secs(60);
 /// The principal is replaced by a backup that was this many times faster in its trial.
 pub(crate) const SWAP_FACTOR: f64 = 2.0;
+/// A principal slower than this share of the speed it was chosen at reopens the race.
+pub(crate) const REOPEN_BELOW: f64 = 0.5;
+/// The race reopens at most once in this long.
+pub(crate) const REOPEN_AFTER: Duration = Duration::from_secs(120);
 // Weight of the newest batch in the principal's moving average.
 const WEIGHT: f64 = 0.3;
 
@@ -50,6 +56,8 @@ pub(crate) enum Outcome {
     },
     /// A backup takes over from the principal.
     Principal(Measured),
+    /// The principal slowed down: new peers are tried next to it.
+    Reopened(Measured),
     /// No ranked peer is connected: dial this one again.
     Redial(Address),
 }
@@ -71,6 +79,9 @@ pub(crate) struct Race {
     tried: usize,
     settled: bool,
     principal: Option<PeerId>,
+    // Speed of the principal when it was chosen.
+    chosen_at: f64,
+    reopened: Option<Instant>,
 }
 
 impl Race {
@@ -148,8 +159,16 @@ impl Race {
             Some(backup) if backup.filters_per_second > current * SWAP_FACTOR => {
                 let backup = backup.clone();
                 self.principal = Some(backup.peer);
+                self.chosen_at = backup.filters_per_second;
                 self.sort();
                 vec![Outcome::Principal(backup)]
+            }
+            None if current < self.chosen_at * REOPEN_BELOW
+                && self
+                    .reopened
+                    .is_none_or(|at| now.duration_since(at) >= REOPEN_AFTER) =>
+            {
+                self.reopen(peer, now)
             }
             _ => Vec::new(),
         }
@@ -215,6 +234,22 @@ impl Race {
         self.principal
     }
 
+    // Race again from `principal`, which keeps downloading while new peers are tried.
+    fn reopen(&mut self, principal: PeerId, now: Instant) -> Vec<Outcome> {
+        self.settled = false;
+        self.principal = None;
+        self.began = Some(now);
+        self.reopened = Some(now);
+        self.tried = 0;
+        self.trials.clear();
+        self.ranking.retain(|m| m.connected);
+        self.sort();
+        match self.ranking.iter().find(|m| m.peer == principal) {
+            Some(measured) => vec![Outcome::Reopened(measured.clone())],
+            None => Vec::new(),
+        }
+    }
+
     fn measure(&mut self, peer: PeerId, now: Instant) -> Vec<Outcome> {
         let Some(trial) = self.trials.remove(&peer) else {
             return Vec::new();
@@ -257,6 +292,7 @@ impl Race {
         };
         self.settled = true;
         self.principal = Some(principal.peer);
+        self.chosen_at = principal.filters_per_second;
         let backups = self
             .ranking
             .iter()
@@ -462,6 +498,64 @@ mod tests {
         }
         assert!(matches!(outcomes.as_slice(), [Outcome::Principal(m)] if m.peer == 5.into()));
         assert_eq!(race.principal(), Some(5.into()));
+    }
+
+    // A race settled on peer 1 alone, as with a single required connection: the others were
+    // dropped to make room, so no backup is connected.
+    fn settled_alone() -> (Race, Instant) {
+        let mut race = Race::default();
+        let now = Instant::now();
+        for (i, s) in [1, 2, 2, 2, 2, 2].iter().enumerate() {
+            trial(&mut race, i as u32 + 1, now, *s);
+        }
+        // The last peer tried stays as a backup until it leaves.
+        race.forget(6.into());
+        assert_eq!(race.principal(), Some(1.into()));
+        assert!(!race.wants_candidate());
+        (race, now)
+    }
+
+    #[test]
+    fn a_principal_that_slows_to_half_its_speed_with_no_backup_reopens_the_race() {
+        let (mut race, now) = settled_alone();
+        // Peer 1 measured 2,000/s; batches at 100/s bring its average below 1,000/s.
+        let mut outcomes = Vec::new();
+        for _ in 0..10 {
+            outcomes = race.batch_done(1.into(), 1000, Duration::from_secs(10), now);
+            if !outcomes.is_empty() {
+                break;
+            }
+        }
+        assert!(matches!(outcomes.as_slice(), [Outcome::Reopened(m)] if m.peer == 1.into()));
+        // New candidates are tried next to it, and it keeps downloading meanwhile.
+        assert!(race.wants_candidate());
+        assert!(race.may_request(1.into()));
+        assert!(race.may_request(9.into()));
+        // A faster candidate wins the new race.
+        let outcomes = trial(&mut race, 9, now, 1);
+        assert_eq!(dropped(&outcomes), vec![PeerId::from(1)]);
+        for peer in 10..=14 {
+            trial(&mut race, peer, now, 4);
+        }
+        assert_eq!(race.principal(), Some(9.into()));
+    }
+
+    #[test]
+    fn a_reopened_race_waits_before_reopening_again() {
+        let (mut race, now) = settled_alone();
+        let slow = |race: &mut Race, at: Instant| {
+            (0..10)
+                .flat_map(|_| race.batch_done(1.into(), 1000, Duration::from_secs(10), at))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(slow(&mut race, now).len(), 1);
+        // Nothing beat peer 1: the race settles on it again after its timeout.
+        assert!(matches!(
+            race.tick(now + RACE_TIMEOUT).as_slice(),
+            [Outcome::Settled { principal, .. }] if principal.peer == 1.into()
+        ));
+        assert!(slow(&mut race, now + RACE_TIMEOUT).is_empty());
+        assert_eq!(slow(&mut race, now + REOPEN_AFTER).len(), 1);
     }
 
     #[test]

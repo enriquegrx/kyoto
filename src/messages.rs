@@ -52,6 +52,14 @@ pub enum Info {
         /// The other peers tried, fastest first, with their rates.
         backups: Vec<(AddrV2, u32)>,
     },
+    /// The principal slowed down to half the speed it was chosen at, with no faster backup
+    /// connected: new peers are tried next to it.
+    RaceReopened {
+        /// The principal.
+        principal: AddrV2,
+        /// Its filters per second now.
+        filters_per_second: u32,
+    },
     /// A backup took over the download of filters.
     PrincipalChanged {
         /// The new principal.
@@ -89,6 +97,13 @@ impl core::fmt::Display for Info {
                 f,
                 "Peer {principal:?} downloads the filters at {filters_per_second} filters/s, {} backups",
                 backups.len()
+            ),
+            Info::RaceReopened {
+                principal,
+                filters_per_second,
+            } => write!(
+                f,
+                "Peer {principal:?} slowed to {filters_per_second} filters/s, trying other peers"
             ),
             Info::PrincipalChanged {
                 peer,

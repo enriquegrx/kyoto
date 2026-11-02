@@ -565,6 +565,12 @@ impl Node {
                         filters_per_second: measured.filters_per_second as u32,
                     });
                 }
+                Outcome::Reopened(measured) => {
+                    self.dialog.send_info(Info::RaceReopened {
+                        principal: measured.address.0,
+                        filters_per_second: measured.filters_per_second as u32,
+                    });
+                }
                 Outcome::Redial((addr, port)) => self.peer_map.redial(addr, port),
             }
         }
