@@ -476,7 +476,7 @@ impl PeerMap {
 
     // Whether a node short of peers should keep running to reconnect to its configured peers.
     pub fn retries_configured_peers(&self) -> bool {
-        self.whitelist_only && self.retry_whitelist && !self.configured.is_empty()
+        self.retry_whitelist && !self.configured.is_empty()
     }
 
     // Queue the configured peers we are not connected to, at most once per retry delay.
@@ -636,6 +636,10 @@ mod tests {
     use super::*;
 
     fn peer_map(whitelist: Whitelist) -> PeerMap {
+        peer_map_retrying(whitelist, false)
+    }
+
+    fn peer_map_retrying(whitelist: Whitelist, retry_whitelist: bool) -> PeerMap {
         let (mtx, _) = mpsc::channel(1);
         let (info_tx, _) = mpsc::channel(1);
         let (warn_tx, _) = mpsc::channel(1);
@@ -646,7 +650,7 @@ mod tests {
             BlockType::default(),
             whitelist,
             false,
-            false,
+            retry_whitelist,
             Arc::new(Dialog::new(info_tx, warn_tx, event_tx)),
             ConnectionType::ClearNet,
             PeerTimeoutConfig::default(),
@@ -660,6 +664,39 @@ mod tests {
             addr: AddrV2::Ipv4(Ipv4Addr::new(last, 0, 0, 1)),
             port: 8333,
         }
+    }
+
+    fn configured(last: u8) -> TrustedPeer {
+        TrustedPeer::from_ip(IpAddr::V4(Ipv4Addr::new(last, 0, 0, 1)))
+    }
+
+    // One address in the book, so picking from it never resolves the DNS seeds.
+    async fn with_one_gossiped(mut peers: PeerMap) -> PeerMap {
+        peers.db.lock().await.add_gossiped(
+            [gossiped(9, ServiceFlags::NETWORK)].into_iter(),
+            &AddrV2::Ipv4(Ipv4Addr::new(1, 1, 1, 1)),
+        );
+        peers
+    }
+
+    fn is_configured(record: &Record) -> bool {
+        record.network_addr().0 == AddrV2::Ipv4(Ipv4Addr::new(7, 0, 0, 1))
+    }
+
+    #[tokio::test]
+    async fn configured_peers_are_tried_again_once_all_were_tried() {
+        let mut peers = with_one_gossiped(peer_map_retrying(vec![configured(7)], true)).await;
+        assert!(is_configured(&peers.next_peer().await.unwrap()));
+        assert!(is_configured(&peers.next_peer().await.unwrap()));
+        // Retries back off: right after one, the address book is used instead.
+        assert!(!is_configured(&peers.next_peer().await.unwrap()));
+    }
+
+    #[tokio::test]
+    async fn without_retries_configured_peers_are_tried_once() {
+        let mut peers = with_one_gossiped(peer_map(vec![configured(7)])).await;
+        assert!(is_configured(&peers.next_peer().await.unwrap()));
+        assert!(!is_configured(&peers.next_peer().await.unwrap()));
     }
 
     #[tokio::test]

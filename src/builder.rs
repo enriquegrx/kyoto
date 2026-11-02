@@ -56,10 +56,12 @@ impl Builder {
         self
     }
 
-    /// With [`whitelist_only`](Self::whitelist_only), reconnect to the whitelist peers when
-    /// they disconnect instead of exiting with
+    /// Try the whitelist peers again once every one of them was tried, instead of moving on
+    /// to the peers the node discovers. With [`whitelist_only`](Self::whitelist_only), this
+    /// reconnects to them instead of exiting with
     /// [`NodeError::NoReachablePeers`](crate::error::NodeError::NoReachablePeers). Retries
-    /// start one second apart and back off up to about a minute while no connection succeeds.
+    /// start one second apart and back off up to about a minute while no connection succeeds;
+    /// between retries, a node that is not whitelist-only connects to discovered peers.
     pub fn retry_whitelist(mut self) -> Self {
         self.config.retry_whitelist = true;
         self
