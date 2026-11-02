@@ -32,7 +32,7 @@ use crate::{
         peer::Peer,
         PeerId, PeerTimeoutConfig, RelayPolicy,
     },
-    BlockType, Dialog, TrustedPeer, TrustedPeerInner,
+    BlockType, Dialog, TrustedPeer, TrustedPeerInner, Warning,
 };
 
 use super::{AddressBook, ConnectionType, MainThreadMessage, PeerThreadMessage};
@@ -257,20 +257,24 @@ impl PeerMap {
             self.timeout_config,
             Arc::clone(&self.tx_queue),
         );
-        let connection = self
-            .connector
-            .connect(addr, port, self.timeout_config.handshake_timeout)
-            .await;
-        let connection = match connection {
-            Ok(conn) => conn,
-            Err(e) => {
-                let mut db_lock = self.db.lock().await;
-                db_lock.failed(&loaded_peer);
-                return Err(e);
-            }
-        };
-        let is_proxy = self.connector.is_proxy();
-        let handle = tokio::spawn(async move { peer.run(connection, is_proxy).await });
+        // Connect inside the peer's task: an unreachable address must not hold up the node,
+        // which keeps serving the peers it has while this one connects.
+        let connector = self.connector.clone();
+        let handshake_timeout = self.timeout_config.handshake_timeout;
+        let db = Arc::clone(&self.db);
+        let dialog = Arc::clone(&self.dialog);
+        let record = loaded_peer.clone();
+        let handle = tokio::spawn(async move {
+            let connection = match connector.connect(addr, port, handshake_timeout).await {
+                Ok(connection) => connection,
+                Err(e) => {
+                    db.lock().await.failed(&record);
+                    dialog.send_warning(Warning::CouldNotConnect);
+                    return Err(e);
+                }
+            };
+            peer.run(connection, connector.is_proxy()).await
+        });
         Ok((
             self.current_id,
             ManagedPeer {
@@ -497,6 +501,29 @@ impl PeerMap {
     }
 
     // Address and port of every live connection.
+    // The next peer to dial, only when it is not one we are already connected to. A configured
+    // peer is handed out again once every configured one was tried, so it may be connected.
+    pub async fn next_unconnected_peer(&mut self) -> Option<Record> {
+        // Leave a configured peer we are connected to in place, for a caller that wants a second
+        // connection to it, like the gossip listener.
+        if let Some(TrustedPeer {
+            address: TrustedPeerInner::Addr(addr),
+            port,
+            ..
+        }) = self.whitelist.last()
+        {
+            let port = port.unwrap_or(default_port_from_network(&self.network));
+            if self.connected().contains(&(addr.clone(), port)) {
+                return None;
+            }
+        }
+        let record = self.next_peer().await?;
+        if self.connected().contains(&record.network_addr()) {
+            return None;
+        }
+        Some(record)
+    }
+
     fn connected(&self) -> Vec<(AddrV2, u16)> {
         self.map
             .values()

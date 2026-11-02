@@ -204,6 +204,12 @@ impl Race {
         }
     }
 
+    /// Does the race need another peer to try? With a single required connection the node keeps
+    /// one more while this holds, so candidates are tried one at a time next to the fastest.
+    pub(crate) fn wants_candidate(&self) -> bool {
+        self.began.is_some() && !self.settled && self.tried < RACE_PEERS
+    }
+
     /// The principal, once the race settled.
     pub(crate) fn principal(&self) -> Option<PeerId> {
         self.principal
@@ -381,6 +387,22 @@ mod tests {
         assert!(race.tick(now + RACE_TIMEOUT - Duration::from_secs(1)).is_empty());
         let outcomes = race.tick(now + RACE_TIMEOUT);
         assert!(matches!(outcomes.as_slice(), [Outcome::Settled { principal, .. }] if principal.peer == 1.into()));
+    }
+
+    #[test]
+    fn the_race_wants_one_new_candidate_until_enough_peers_were_tried() {
+        let mut race = Race::default();
+        let now = Instant::now();
+        // Nothing to try before the first batch.
+        assert!(!race.wants_candidate());
+        trial(&mut race, 1, now, 2);
+        assert!(race.wants_candidate());
+        for peer in 2..RACE_PEERS as u32 {
+            trial(&mut race, peer, now, 9);
+            assert!(race.wants_candidate());
+        }
+        trial(&mut race, RACE_PEERS as u32, now, 9);
+        assert!(!race.wants_candidate());
     }
 
     #[test]
