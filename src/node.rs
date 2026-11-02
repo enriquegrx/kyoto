@@ -344,7 +344,16 @@ impl Node {
                 connected: live,
                 required,
             });
-            match self.peer_map.next_peer().await {
+            let next = match self.state {
+                NodeState::Behind => self.peer_map.next_peer().await,
+                // Past the headers every peer must serve compact filters, and most addresses
+                // do not: prefer the ones announcing them.
+                _ => match self.peer_map.next_filter_peer().await {
+                    Some(record) => Some(record),
+                    None => self.peer_map.next_peer().await,
+                },
+            };
+            match next {
                 Some(address) => {
                     if self.peer_map.dispatch(address).await.is_err() {
                         self.dialog.send_warning(Warning::CouldNotConnect);
@@ -366,7 +375,7 @@ impl Node {
         // The race tries its candidates one at a time, next to the fastest peer. A candidate is
         // optional: without one the node goes on with the peers it has.
         if live >= required && live < self.race_candidate_peers() {
-            if let Some(address) = self.peer_map.next_candidate().await {
+            if let Some(address) = self.peer_map.next_filter_peer().await {
                 if self.peer_map.dispatch(address).await.is_err() {
                     self.dialog.send_warning(Warning::CouldNotConnect);
                 }
