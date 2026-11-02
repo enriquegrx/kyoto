@@ -40,7 +40,7 @@ use super::{AddressBook, ConnectionType, MainThreadMessage, PeerThreadMessage};
 const LOCAL_HOST: IpAddr = IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1));
 // Draws from the address book before giving up on finding a peer we are not connected to.
 const MAX_SELECT_ATTEMPTS: usize = 32;
-// Few addresses announce compact filters, so a peer for them is looked for longer.
+// Few addresses announce compact filters, so a race candidate is looked for longer.
 const CANDIDATE_SELECT_ATTEMPTS: usize = 512;
 // Wait before retrying the configured peers (`retry_whitelist`), doubled after each
 // retry that does not end in a connection.
@@ -502,10 +502,10 @@ impl PeerMap {
         self.retry_delay = (self.retry_delay * 2).min(MAX_RETRY_DELAY);
     }
 
-    // The next peer to ask for compact filters: a configured peer, or else one from the address
-    // book that announces them. Never a peer we are already connected to. Most addresses in the
-    // book serve no filters, and dialing them only delays the sync.
-    pub async fn next_filter_peer(&mut self) -> Option<Record> {
+    // The next peer for the race to try: a configured peer, or else one from the address book
+    // that announces compact filters. Never a peer we are already connected to. Most addresses
+    // in the book serve no filters, and a candidate that cannot serve them only delays the race.
+    pub async fn next_candidate(&mut self) -> Option<Record> {
         if let Some(TrustedPeer {
             address: TrustedPeerInner::Addr(addr),
             port,
@@ -663,7 +663,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_filter_peer_announces_compact_filters() {
+    async fn a_race_candidate_announces_compact_filters() {
         let mut peers = peer_map(Vec::new());
         let cbf = ServiceFlags::NETWORK | ServiceFlags::COMPACT_FILTERS;
         let addrs = (1..=20).map(|i| gossiped(i, ServiceFlags::NETWORK)).chain([gossiped(99, cbf)]);
@@ -673,13 +673,13 @@ mod tests {
             .await
             .add_gossiped(addrs, &AddrV2::Ipv4(Ipv4Addr::new(1, 1, 1, 1)));
         for _ in 0..20 {
-            let candidate = peers.next_filter_peer().await.expect("a peer with filters");
+            let candidate = peers.next_candidate().await.expect("a peer with filters");
             assert!(candidate.service_flags().has(ServiceFlags::COMPACT_FILTERS));
         }
     }
 
     #[tokio::test]
-    async fn without_a_peer_announcing_filters_there_is_no_filter_peer() {
+    async fn without_a_peer_announcing_filters_there_is_no_candidate() {
         let mut peers = peer_map(Vec::new());
         let addrs = (1..=5).map(|i| gossiped(i, ServiceFlags::NETWORK));
         peers
@@ -687,6 +687,6 @@ mod tests {
             .lock()
             .await
             .add_gossiped(addrs, &AddrV2::Ipv4(Ipv4Addr::new(1, 1, 1, 1)));
-        assert!(peers.next_filter_peer().await.is_none());
+        assert!(peers.next_candidate().await.is_none());
     }
 }
