@@ -92,7 +92,7 @@ pub use {
 
 #[doc(inline)]
 pub use bitcoin::{
-    bip158::BlockFilter, block::Header, p2p::address::AddrV2, p2p::message_network::RejectReason,
+    bip158::BlockFilter, bip158::FilterHeader, block::Header, p2p::address::AddrV2, p2p::message_network::RejectReason,
     p2p::ServiceFlags, Block, BlockHash, FeeRate, Network, ScriptBuf, Transaction, Wtxid,
 };
 

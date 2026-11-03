@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 
 use bitcoin::p2p::address::AddrV2;
 use bitcoin::p2p::ServiceFlags;
+use bitcoin::bip158::FilterHeader;
 use bitcoin::Transaction;
 use bitcoin::{block::Header, p2p::message_network::RejectReason, BlockHash, FeeRate, Wtxid};
 use tokio::sync::mpsc::Receiver;
@@ -182,6 +183,7 @@ pub(crate) enum ClientMessage {
     GetPeerInfo(ClientRequest<(), Vec<(AddrV2, ServiceFlags)>>),
     /// Look up a header at a specific height in the chain of most work.
     GetHeader(ClientRequest<u32, Option<IndexedHeader>>),
+    GetFilterHeader(ClientRequest<u32, Option<FilterHeader>>),
     /// Look up the height of a block hash in the chain of most work.
     HeightOfHash(ClientRequest<BlockHash, Option<u32>>),
     /// Look for unconfirmed transactions.

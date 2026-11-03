@@ -306,6 +306,18 @@ impl Node {
                                     self.dialog.send_warning(Warning::ChannelDropped);
                                 };
                             }
+                            ClientMessage::GetFilterHeader(request) => {
+                                let (height, oneshot) = request.into_values();
+                                let header = self
+                                    .chain
+                                    .header_chain
+                                    .block_hash_at_height(height)
+                                    .and_then(|hash| self.chain.header_chain.filter_commitment(hash))
+                                    .map(|commitment| commitment.header);
+                                if oneshot.send(header).is_err() {
+                                    self.dialog.send_warning(Warning::ChannelDropped);
+                                };
+                            }
                             ClientMessage::HeightOfHash(request) => {
                                 let (hash, oneshot) = request.into_values();
                                 let height =

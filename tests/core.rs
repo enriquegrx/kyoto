@@ -1210,3 +1210,43 @@ async fn filter_headers_by_checkpoints() {
     );
     rpc.stop().unwrap();
 }
+
+#[tokio::test]
+async fn filter_headers_match_the_ones_bitcoind_computes() {
+    let (bitcoind, socket_addr) = start_bitcoind(false).unwrap();
+    let rpc = &bitcoind.client;
+    let tempdir = tempfile::TempDir::new().unwrap().path().to_owned();
+    let miner = rpc.new_address().unwrap();
+    mine_blocks(rpc, &miner, 12, 2).await;
+    let best = best_hash(rpc);
+    let (node, client) = new_node(
+        socket_addr,
+        tempdir,
+        ChainState::Checkpoint(HashCheckpoint::from_genesis(bitcoin::Network::Regtest)),
+    );
+    tokio::task::spawn(async move { node.run().await });
+    let Client {
+        requester,
+        info_rx,
+        warn_rx,
+        event_rx: mut channel,
+    } = client;
+    tokio::task::spawn(async move { print_logs(info_rx, warn_rx).await });
+    sync_assert(&best, &mut channel).await;
+    let tip = num_blocks(rpc) as u32;
+    for height in [1, tip / 2, tip] {
+        let hash = rpc.get_block_hash(height as u64).unwrap().block_hash().unwrap();
+        let expected = rpc
+            .call::<serde_json::Value>("getblockfilter", &[serde_json::json!(hash.to_string())])
+            .unwrap();
+        let header = requester.get_filter_header(height).await.unwrap();
+        assert_eq!(
+            header.map(|h| h.to_string()),
+            expected["header"].as_str().map(str::to_string),
+            "filter header at {height}"
+        );
+    }
+    // Above the tip there is none.
+    assert_eq!(requester.get_filter_header(tip + 1).await.unwrap(), None);
+    requester.shutdown().unwrap();
+}

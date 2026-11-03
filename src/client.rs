@@ -1,5 +1,6 @@
 use bitcoin::p2p::address::AddrV2;
 use bitcoin::p2p::ServiceFlags;
+use bitcoin::bip158::FilterHeader;
 use bitcoin::{Amount, Transaction, Wtxid};
 use bitcoin::{BlockHash, FeeRate};
 use tokio::sync::mpsc;
@@ -248,6 +249,23 @@ impl Requester {
         let request = ClientRequest::new(height, tx);
         self.ntx
             .send(ClientMessage::GetHeader(request))
+            .map_err(|_| ClientError::SendError)?;
+        rx.await.map_err(|_| ClientError::RecvError)
+    }
+
+    /// The BIP157 filter header at `height` in the locally synced chain of most work: the
+    /// commitment to every filter up to that block, checked against the filter headers of
+    /// several peers. Returns `None` above the synced filter headers, and below the height
+    /// the node started at.
+    ///
+    /// # Errors
+    ///
+    /// If the node has stopped running.
+    pub async fn get_filter_header(&self, height: u32) -> Result<Option<FilterHeader>, ClientError> {
+        let (tx, rx) = tokio::sync::oneshot::channel::<Option<FilterHeader>>();
+        let request = ClientRequest::new(height, tx);
+        self.ntx
+            .send(ClientMessage::GetFilterHeader(request))
             .map_err(|_| ClientError::SendError)?;
         rx.await.map_err(|_| ClientError::RecvError)
     }
