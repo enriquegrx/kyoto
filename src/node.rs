@@ -634,7 +634,7 @@ impl Node {
             self.chain.forget_filter_peer(peer);
             self.chain.forget_cf_peer(peer);
             self.batch_started.remove(&peer);
-            let outcomes = self.race.forget(peer);
+            let outcomes = self.race.forget(peer, Instant::now());
             self.apply_race(outcomes);
         }
         if self.chain.is_filters_synced() {
