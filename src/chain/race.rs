@@ -7,8 +7,7 @@
 //! fastest connected peer downloads every remaining filter on its own, and the others are kept
 //! as backups, ranked from fastest to slowest. A principal that slows to half the speed it was
 //! chosen at, with no faster backup connected, reopens the race, at most once per
-//! [`REOPEN_AFTER`]. A principal that disconnects leaves the ranking: the best backup takes over,
-//! or is dialed again, and with no measured peer left the race starts over.
+//! [`REOPEN_AFTER`].
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
@@ -106,7 +105,7 @@ impl Race {
     pub(crate) fn requested(&mut self, peer: PeerId, address: Address, now: Instant) -> bool {
         if self.settled {
             if self.principal.is_none() {
-                self.take_over(peer, address);
+                self.principal = Some(peer);
             }
             return false;
         }
@@ -200,7 +199,7 @@ impl Race {
     }
 
     /// `peer` disconnected.
-    pub(crate) fn forget(&mut self, peer: PeerId, now: Instant) -> Vec<Outcome> {
+    pub(crate) fn forget(&mut self, peer: PeerId) -> Vec<Outcome> {
         self.trials.remove(&peer);
         if let Some(entry) = self.ranking.iter_mut().find(|m| m.peer == peer) {
             entry.connected = false;
@@ -208,9 +207,6 @@ impl Race {
         if !self.settled || self.principal != Some(peer) {
             return Vec::new();
         }
-        // A principal that left is not dialed again: one that keeps dropping the connection
-        // would otherwise be dialed back after every drop.
-        self.ranking.retain(|m| m.peer != peer);
         match self.fastest_connected().cloned() {
             Some(next) => {
                 self.principal = Some(next.peer);
@@ -219,33 +215,10 @@ impl Race {
             None => {
                 // The next peer that asks for filters takes over.
                 self.principal = None;
-                match self.ranking.first() {
+                match self.ranking.iter().find(|m| m.peer != peer) {
                     Some(best) => vec![Outcome::Redial(best.address.clone())],
-                    // Every measured peer is gone: try new ones.
-                    None => self.reopen(peer, now),
+                    None => Vec::new(),
                 }
-            }
-        }
-    }
-
-    // `peer` asks for filters with no principal, and takes over. A ranked peer dialed again
-    // comes back under a new id: its entry follows it, so its speed is still tracked.
-    fn take_over(&mut self, peer: PeerId, address: Address) {
-        self.principal = Some(peer);
-        match self.ranking.iter_mut().find(|m| m.address == address) {
-            Some(entry) => {
-                entry.peer = peer;
-                entry.connected = true;
-                self.chosen_at = entry.filters_per_second;
-            }
-            None => {
-                self.ranking.push(Measured {
-                    peer,
-                    address,
-                    filters_per_second: self.chosen_at,
-                    connected: true,
-                });
-                self.sort();
             }
         }
     }
@@ -506,7 +479,7 @@ mod tests {
     #[test]
     fn the_next_backup_takes_over_when_the_principal_leaves() {
         let mut race = settled_race();
-        let outcomes = race.forget(4.into(), Instant::now());
+        let outcomes = race.forget(4.into());
         assert!(matches!(outcomes.as_slice(), [Outcome::Principal(m)] if m.peer == 5.into()));
         assert!(race.may_request(5.into()));
     }
@@ -536,7 +509,7 @@ mod tests {
             trial(&mut race, i as u32 + 1, now, *s);
         }
         // The last peer tried stays as a backup until it leaves.
-        race.forget(6.into(), Instant::now());
+        race.forget(6.into());
         assert_eq!(race.principal(), Some(1.into()));
         assert!(!race.wants_candidate());
         (race, now)
@@ -588,62 +561,15 @@ mod tests {
     #[test]
     fn with_no_backup_connected_the_best_one_is_dialed_again() {
         let mut race = settled_race();
-        race.forget(1.into(), Instant::now());
-        race.forget(5.into(), Instant::now());
-        race.forget(6.into(), Instant::now());
-        let outcomes = race.forget(4.into(), Instant::now());
+        race.forget(1.into());
+        race.forget(5.into());
+        race.forget(6.into());
+        let outcomes = race.forget(4.into());
         // Peer 4 itself just left; the best of the rest is peer 5.
         assert_eq!(outcomes, vec![Outcome::Redial(address(5))]);
         // Meanwhile any peer that asks becomes the principal.
         assert!(race.may_request(9.into()));
         race.requested(9.into(), address(9), Instant::now());
         assert_eq!(race.principal(), Some(9.into()));
-    }
-
-    // Settled on peer 4 with every backup disconnected; peer 4 then left and peer 5 was dialed
-    // again. It connected as peer 9 and took over.
-    fn redialed_principal() -> Race {
-        let mut race = settled_race();
-        let now = Instant::now();
-        for peer in [1, 5, 6] {
-            race.forget(peer.into(), now);
-        }
-        assert_eq!(race.forget(4.into(), now), vec![Outcome::Redial(address(5))]);
-        race.requested(9.into(), address(5), now);
-        assert_eq!(race.principal(), Some(9.into()));
-        race
-    }
-
-    #[test]
-    fn a_principal_that_leaves_is_not_dialed_again() {
-        let mut race = redialed_principal();
-        // Peer 5, back as peer 9, leaves too: neither it nor peer 4 is dialed again.
-        let outcomes = race.forget(9.into(), Instant::now());
-        assert_eq!(outcomes, vec![Outcome::Redial(address(6))]);
-    }
-
-    #[test]
-    fn a_principal_dialed_again_is_measured() {
-        let mut race = redialed_principal();
-        let now = Instant::now();
-        // Peer 5 measured 1,000/s; batches at 100/s bring its average below 500/s.
-        let outcomes: Vec<Outcome> = (0..10)
-            .flat_map(|_| race.batch_done(9.into(), 1000, Duration::from_secs(10), now))
-            .collect();
-        assert!(matches!(outcomes.as_slice(), [Outcome::Reopened(m)] if m.peer == 9.into()));
-    }
-
-    #[test]
-    fn with_no_ranked_peer_left_the_race_reopens() {
-        let mut race = Race::default();
-        let now = Instant::now();
-        trial(&mut race, 1, now, 2);
-        race.tick(now + RACE_TIMEOUT);
-        assert_eq!(race.principal(), Some(1.into()));
-        assert!(race.forget(1.into(), now + RACE_TIMEOUT).is_empty());
-        // New peers are tried, and the first that asks for filters starts its trial.
-        assert!(race.wants_candidate());
-        assert!(race.may_request(9.into()));
-        assert!(race.requested(9.into(), address(9), now + RACE_TIMEOUT));
     }
 }
