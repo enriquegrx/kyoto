@@ -7,7 +7,8 @@
 //! fastest connected peer downloads every remaining filter on its own, and the others are kept
 //! as backups, ranked from fastest to slowest. A principal that slows to half the speed it was
 //! chosen at, with no faster backup connected, reopens the race, at most once per
-//! [`REOPEN_AFTER`].
+//! [`REOPEN_AFTER`]. A principal that disconnects leaves the ranking, so it is not dialed
+//! back after every drop.
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
@@ -79,6 +80,8 @@ pub(crate) struct Race {
     tried: usize,
     settled: bool,
     principal: Option<PeerId>,
+    // Where the principal is, to leave it out of the ranking once it disconnects.
+    principal_address: Option<Address>,
     // Speed of the principal when it was chosen.
     chosen_at: f64,
     reopened: Option<Instant>,
@@ -106,6 +109,7 @@ impl Race {
         if self.settled {
             if self.principal.is_none() {
                 self.principal = Some(peer);
+                self.principal_address = Some(address);
             }
             return false;
         }
@@ -159,6 +163,7 @@ impl Race {
             Some(backup) if backup.filters_per_second > current * SWAP_FACTOR => {
                 let backup = backup.clone();
                 self.principal = Some(backup.peer);
+                self.principal_address = Some(backup.address.clone());
                 self.chosen_at = backup.filters_per_second;
                 self.sort();
                 vec![Outcome::Principal(backup)]
@@ -207,15 +212,22 @@ impl Race {
         if !self.settled || self.principal != Some(peer) {
             return Vec::new();
         }
+        // A principal that left is not dialed again: one that keeps dropping the connection
+        // would be dialed back after every drop. It may have come back under another id, so
+        // its entries go by address.
+        let gone = self.principal_address.take();
+        self.ranking
+            .retain(|m| m.peer != peer && Some(&m.address) != gone.as_ref());
         match self.fastest_connected().cloned() {
             Some(next) => {
                 self.principal = Some(next.peer);
+                self.principal_address = Some(next.address.clone());
                 vec![Outcome::Principal(next)]
             }
             None => {
                 // The next peer that asks for filters takes over.
                 self.principal = None;
-                match self.ranking.iter().find(|m| m.peer != peer) {
+                match self.ranking.first() {
                     Some(best) => vec![Outcome::Redial(best.address.clone())],
                     None => Vec::new(),
                 }
@@ -292,6 +304,7 @@ impl Race {
         };
         self.settled = true;
         self.principal = Some(principal.peer);
+        self.principal_address = Some(principal.address.clone());
         self.chosen_at = principal.filters_per_second;
         let backups = self
             .ranking
@@ -571,5 +584,19 @@ mod tests {
         assert!(race.may_request(9.into()));
         race.requested(9.into(), address(9), Instant::now());
         assert_eq!(race.principal(), Some(9.into()));
+    }
+
+    #[test]
+    fn a_principal_that_leaves_is_not_dialed_again() {
+        let mut race = settled_race();
+        for peer in [1, 5, 6] {
+            race.forget(peer.into());
+        }
+        assert_eq!(race.forget(4.into()), vec![Outcome::Redial(address(5))]);
+        // Peer 5 comes back as peer 9, takes over and leaves too: it is not dialed again,
+        // nor is peer 4.
+        race.requested(9.into(), address(5), Instant::now());
+        assert_eq!(race.principal(), Some(9.into()));
+        assert_eq!(race.forget(9.into()), vec![Outcome::Redial(address(6))]);
     }
 }
