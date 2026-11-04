@@ -587,6 +587,20 @@ mod tests {
     }
 
     #[test]
+    fn a_principal_that_leaves_hands_over_to_the_fastest_connected_peer() {
+        let mut race = settled_race();
+        let next = |outcomes: Vec<Outcome>| match outcomes.as_slice() {
+            [Outcome::Principal(m)] => m.peer,
+            other => panic!("expected a new principal, got {other:?}"),
+        };
+        assert_eq!(next(race.forget(4.into())), 5.into());
+        assert_eq!(race.principal(), Some(5.into()));
+        // The one that took over leaves too: the next connected one, not peer 5 again.
+        assert_eq!(next(race.forget(5.into())), 6.into());
+        assert_eq!(race.principal(), Some(6.into()));
+    }
+
+    #[test]
     fn a_principal_that_leaves_is_not_dialed_again() {
         let mut race = settled_race();
         for peer in [1, 5, 6] {
