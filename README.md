@@ -13,6 +13,23 @@
   </p>
 </div>
 
+> **This is a fork.** It is [Kyoto](https://github.com/2140-dev/kyoto) 0.8.1 with changes made for
+> [Nido](https://git.semillabitcoin.com/semillabitcoin/nido), a Sparrow Wallet companion by
+> [Semilla Bitcoin](https://semillabitcoin.com). It is not an official release of Kyoto: for that,
+> use the upstream repository and the `bip157` crate.
+>
+> The changes, on top of upstream 0.8.1, are about downloading compact filters faster and more
+> reliably from public peers:
+>
+> - filter batches are downloaded from several peers at once, and peers race to serve them, so
+>   the fastest one downloads the rest; peers much slower than the best are dropped;
+> - filter headers are synced in ranges checked against agreed checkpoints;
+> - several blocks are requested at once;
+> - fixes to peer handling: no duplicate connections, optional reconnection to whitelisted peers,
+>   no dialing back a filter peer that disconnected.
+>
+> We intend to propose these changes upstream. The license is unchanged (MIT or Apache-2.0).
+
 ## About
 
 Kyoto is aiming to be a simple, memory-conservative, and private Bitcoin client for developers to build wallet applications. To read more about the scope, usage recommendations, and implementation details, see [DETAILS.md](./doc/DETAILS.md).
