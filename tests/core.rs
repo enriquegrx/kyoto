@@ -801,7 +801,8 @@ async fn gossip_subscription() {
             bitcoin::Network::Regtest,
         )))
         .add_peer(host)
-        .add_peer(host);
+        .whitelist_only()
+        .retry_whitelist();
     let (node, client) = builder.build();
     tokio::task::spawn(async move { node.run().await });
     let Client {

@@ -109,7 +109,10 @@ pub(crate) struct PeerMap {
     whitelist: Whitelist,
     // The peers the user configured, kept to reconnect to them with `retry_whitelist`.
     configured: Whitelist,
+    // Resolved addresses of a single configured hostname, for its relay connection.
+    single_name_addresses: Vec<AddrV2>,
     next_retry: Option<Instant>,
+    next_gossip_retry: Option<Instant>,
     retry_delay: Duration,
     dialog: Arc<Dialog>,
     timeout_config: PeerTimeoutConfig,
@@ -144,8 +147,10 @@ impl PeerMap {
             db: Arc::new(Mutex::new(AddressBook::new())),
             connector: connection_type,
             configured: whitelist.clone(),
+            single_name_addresses: Vec::new(),
             whitelist,
             next_retry: None,
+            next_gossip_retry: None,
             retry_delay: MIN_RETRY_DELAY,
             excluded: HashSet::new(),
             dialog,
@@ -229,6 +234,31 @@ impl PeerMap {
             }
             GossipSubscriptionStatus::Unsubscribed => Ok(()),
         }
+    }
+
+    // A blocks-only connection never requests transaction inventory. A single
+    // trusted node therefore needs a second connection with transaction relay on.
+    pub async fn next_gossip_peer(&mut self) -> Option<Record> {
+        if self.configured.len() != 1 || (!self.whitelist_only && self.network != Network::Regtest) {
+            return self.next_peer().await;
+        }
+        let now = Instant::now();
+        if self.next_gossip_retry.is_some_and(|next| now < next) {
+            return None;
+        }
+        let configured = &self.configured[0];
+        let port = configured.port.unwrap_or_else(|| default_port_from_network(&self.network));
+        let peer = self.map.values().find(|peer| {
+            let (addr, remote_port) = peer.record.network_addr();
+            !peer.handle.is_finished() && peer.record.service_flags().has(ServiceFlags::NETWORK)
+                && remote_port == port
+                && match &configured.address {
+                    TrustedPeerInner::Addr(expected) => expected == &addr,
+                    TrustedPeerInner::Hostname(_) => self.single_name_addresses.contains(&addr),
+                }
+        })?;
+        self.next_gossip_retry = Some(now + MIN_RETRY_DELAY);
+        Some(peer.record.clone())
     }
 
     // Send out a TCP connection to a new peer and begin tracking the task
@@ -406,6 +436,9 @@ impl PeerMap {
                                     "Hostname {host} resolved to no addresses, skipping"
                                 ));
                                 continue;
+                            }
+                            if matches!(self.configured.as_slice(), [one] if matches!(&one.address, TrustedPeerInner::Hostname(name) if name == &host)) {
+                                self.single_name_addresses.clone_from(&resolved);
                             }
                             crate::debug!(format!(
                                 "Resolved {host} to {} address(es)",
@@ -690,6 +723,26 @@ mod tests {
         assert!(is_configured(&peers.next_peer().await.unwrap()));
         // Retries back off: right after one, the address book is used instead.
         assert!(!is_configured(&peers.next_peer().await.unwrap()));
+    }
+
+    #[tokio::test]
+    async fn one_configured_sync_peer_can_also_receive_transaction_gossip() {
+        for (network, whitelist_only) in [(Network::Regtest, false), (Network::Bitcoin, true)] {
+            let target: std::net::SocketAddr = "127.0.0.1:28444".parse().unwrap();
+            let mut peers = with_one_gossiped(peer_map_retrying(vec![TrustedPeer::from_socket_addr(target)], true)).await;
+            peers.network = network;
+            peers.whitelist_only = whitelist_only;
+            assert!(peers.next_gossip_peer().await.is_none(), "wait until the selected sync peer connects");
+            let mut record = peers.next_peer().await.unwrap();
+            record.update_service_flags(ServiceFlags::NETWORK);
+            let (ptx, _) = mpsc::channel(1);
+            peers.map.insert(PeerId(1), ManagedPeer {
+                record, broadcast_min: FeeRate::BROADCAST_MIN, ptx, handle: tokio::spawn(std::future::pending()),
+            });
+            let gossip = peers.next_gossip_peer().await.unwrap();
+            assert_eq!(gossip.network_addr(), (AddrV2::Ipv4(Ipv4Addr::LOCALHOST), target.port()));
+            assert!(peers.next_gossip_peer().await.is_none(), "throttle a failed relay connection");
+        }
     }
 
     #[tokio::test]
