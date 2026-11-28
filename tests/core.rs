@@ -81,7 +81,12 @@ async fn mine_blocks(
     num_blocks: usize,
     time: u64,
 ) {
-    rpc.generate_to_address(num_blocks, miner).unwrap();
+    // Keep each mining RPC inside the client's deadline, including on shared CI runners.
+    const BATCH: usize = 50;
+    for start in (0..num_blocks).step_by(BATCH) {
+        rpc.generate_to_address((num_blocks - start).min(BATCH), miner)
+            .unwrap();
+    }
     tokio::time::sleep(Duration::from_secs(time)).await;
 }
 
