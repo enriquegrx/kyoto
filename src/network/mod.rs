@@ -92,6 +92,43 @@ impl std::fmt::Display for PeerId {
     }
 }
 
+/// An identity for filter-header voting. A new socket or port in the same public
+/// address group cannot supply a second independent vote.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FilterVoter {
+    Connection(PeerId),
+    Ipv4([u8; 2]),
+    Ipv6([u8; 4]),
+    Onion(u8),
+}
+
+impl FilterVoter {
+    pub(crate) fn group(addr: &AddrV2) -> Option<Self> {
+        match addr {
+            AddrV2::Ipv4(v4) => {
+                let [a, b, ..] = v4.octets();
+                Some(Self::Ipv4([a, b]))
+            }
+            AddrV2::Ipv6(v6) => match v6.to_ipv4_mapped() {
+                Some(v4) => Self::group(&AddrV2::Ipv4(v4)),
+                None => {
+                    let [a, b, c, d, ..] = v6.octets();
+                    Some(Self::Ipv6([a, b, c, d]))
+                }
+            },
+            AddrV2::TorV3(key) => Some(Self::Onion(key[0] >> 4)),
+            _ => None,
+        }
+    }
+}
+
+#[cfg(test)]
+impl From<u32> for FilterVoter {
+    fn from(id: u32) -> Self {
+        Self::Connection(PeerId(id))
+    }
+}
+
 // Configuration for peer connection timeouts
 #[derive(Debug, Clone, Copy, PartialEq, PartialOrd)]
 pub(crate) struct PeerTimeoutConfig {

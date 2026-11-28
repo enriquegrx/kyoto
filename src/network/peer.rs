@@ -758,7 +758,10 @@ mod tests {
                 panic!("expected filter headers");
             };
             assert!(matches!(
-                chain.sync_cf_headers(forwarded.nonce, payload),
+                chain.sync_cf_headers(
+                    crate::network::FilterVoter::Connection(forwarded.nonce),
+                    payload
+                ),
                 Ok(CFHeaderChanges::Extended)
             ));
             previous_filter_header = filter_hash.filter_header(&previous_filter_header);
@@ -777,13 +780,19 @@ mod tests {
             panic!("expected filter headers");
         };
         assert!(matches!(
-            chain.sync_cf_headers(forwarded.nonce, payload.clone()),
+            chain.sync_cf_headers(
+                crate::network::FilterVoter::Connection(forwarded.nonce),
+                payload.clone()
+            ),
             Ok(CFHeaderChanges::AddedToQueue)
         ));
         assert!(!chain.is_cf_headers_synced());
         payload.stop_hash = parent.block_hash();
         assert!(matches!(
-            chain.sync_cf_headers(forwarded.nonce, payload),
+            chain.sync_cf_headers(
+                crate::network::FilterVoter::Connection(forwarded.nonce),
+                payload
+            ),
             Err(CFHeaderSyncError::PrevHeaderMismatch)
         ));
         tokio::time::advance(peer.timeout_config.response_timeout + Duration::from_secs(1)).await;

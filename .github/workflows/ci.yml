@@ -5,14 +5,10 @@
  
 name: CI
 
-# Run on direct commits to master, including merges, and any pull requests against master.
 on:
   push:
-    branches:
-      - master
-  pull_request:
-    branches:
-      - master
+    branches: [main, mejoras]
+  pull_request: {}
 
 jobs:
   # Quick canary of code as well as potential issues with upcoming toolchains.

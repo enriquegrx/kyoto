@@ -42,8 +42,7 @@ fn start_bitcoind(with_v2_transport: bool) -> anyhow::Result<(bitcoind::BitcoinD
     conf.args.push("--rest=1");
     conf.args.push("--server=1");
     conf.args.push("--listen=1");
-    let tempdir = tempfile::TempDir::new()?;
-    conf.tmpdir = Some(tempdir.path().to_owned());
+    // BitcoinD owns its temporary datadir for the lifetime of the running daemon.
     if with_v2_transport {
         conf.args.push("--v2transport=1")
     } else {
@@ -82,7 +81,12 @@ async fn mine_blocks(
     num_blocks: usize,
     time: u64,
 ) {
-    rpc.generate_to_address(num_blocks, miner).unwrap();
+    // Keep each mining RPC inside the client's deadline, including on shared CI runners.
+    const BATCH: usize = 50;
+    for start in (0..num_blocks).step_by(BATCH) {
+        rpc.generate_to_address((num_blocks - start).min(BATCH), miner)
+            .unwrap();
+    }
     tokio::time::sleep(Duration::from_secs(time)).await;
 }
 
@@ -801,7 +805,8 @@ async fn gossip_subscription() {
             bitcoin::Network::Regtest,
         )))
         .add_peer(host)
-        .add_peer(host);
+        .whitelist_only()
+        .retry_whitelist();
     let (node, client) = builder.build();
     tokio::task::spawn(async move { node.run().await });
     let Client {
@@ -1190,7 +1195,10 @@ async fn filter_headers_by_checkpoints() {
         mut warn_rx,
         event_rx: mut channel,
     } = client;
-    tokio::task::spawn(async move { let mut info_rx = info_rx; while info_rx.recv().await.is_some() {} });
+    tokio::task::spawn(async move {
+        let mut info_rx = info_rx;
+        while info_rx.recv().await.is_some() {}
+    });
     let warnings = tokio::task::spawn(async move {
         let mut seen = Vec::new();
         while let Some(warning) = warn_rx.recv().await {
@@ -1235,7 +1243,11 @@ async fn filter_headers_match_the_ones_bitcoind_computes() {
     sync_assert(&best, &mut channel).await;
     let tip = num_blocks(rpc) as u32;
     for height in [1, tip / 2, tip] {
-        let hash = rpc.get_block_hash(height as u64).unwrap().block_hash().unwrap();
+        let hash = rpc
+            .get_block_hash(height as u64)
+            .unwrap()
+            .block_hash()
+            .unwrap();
         let expected = rpc
             .call::<serde_json::Value>("getblockfilter", &[serde_json::json!(hash.to_string())])
             .unwrap();
