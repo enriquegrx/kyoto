@@ -829,6 +829,8 @@ impl Node {
         let block_hash = block.block_hash();
         let height = match self.chain.header_chain.height_of_hash(block_hash) {
             Some(height) => height,
+            // The chain can reorganize while a requested block is in transit.
+            None if self.block_queue.was_recently_requested(&block_hash) => return None,
             None => {
                 self.dialog.send_warning(Warning::UnexpectedSyncError {
                     warning: "A block received does not have a known hash".into(),

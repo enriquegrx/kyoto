@@ -1,5 +1,5 @@
 use std::{
-    collections::{HashSet, VecDeque},
+    collections::VecDeque,
     time::Duration,
 };
 
@@ -11,6 +11,8 @@ use crate::{error::FetchBlockError, messages::ClientRequest, BlockType, IndexedB
 const RETRY_PADDING: Duration = Duration::from_secs(1);
 /// Blocks requested at once. Each is retried on its own when it does not arrive in time.
 pub(crate) const BLOCKS_IN_FLIGHT: usize = 4;
+// Keep enough history for late replies from earlier in-flight windows.
+const RECENT_REQUESTS: usize = 256;
 
 #[derive(Debug)]
 pub(crate) struct BlockQueue {
@@ -19,7 +21,7 @@ pub(crate) struct BlockQueue {
     in_flight: Vec<(Request, Instant)>,
     max_in_flight: usize,
     spam_limit: Duration,
-    completed: HashSet<BlockHash>,
+    recently_finished: VecDeque<BlockHash>,
 }
 
 impl BlockQueue {
@@ -33,7 +35,7 @@ impl BlockQueue {
             in_flight: Vec::new(),
             max_in_flight: max_in_flight.max(1),
             spam_limit: response_timeout + RETRY_PADDING,
-            completed: HashSet::new(),
+            recently_finished: VecDeque::new(),
         }
     }
 
@@ -71,12 +73,12 @@ impl BlockQueue {
     pub(crate) fn process_block(&mut self, block: &BlockHash) -> ProcessBlockResponse {
         if let Some(position) = self.in_flight.iter().position(|(r, _)| r.hash.eq(block)) {
             let (request, _) = self.in_flight.remove(position);
-            self.completed.insert(*block);
+            self.remember(*block);
             return ProcessBlockResponse::Accepted {
                 block_recipient: request.recipient,
             };
         }
-        if self.completed.contains(block) {
+        if self.was_recently_requested(block) {
             return ProcessBlockResponse::LateResponse;
         }
         ProcessBlockResponse::UnknownHash
@@ -89,8 +91,23 @@ impl BlockQueue {
 
     pub(crate) fn remove(&mut self, hashes: &[BlockHash]) {
         self.queue.retain(|request| !hashes.contains(&request.hash));
-        self.in_flight
-            .retain(|(request, _)| !hashes.contains(&request.hash));
+        for hash in hashes {
+            if let Some(index) = self.in_flight.iter().position(|(request, _)| request.hash == *hash) {
+                self.in_flight.swap_remove(index);
+                self.remember(*hash);
+            }
+        }
+    }
+
+    fn remember(&mut self, hash: BlockHash) {
+        if self.recently_finished.len() == RECENT_REQUESTS {
+            self.recently_finished.pop_front();
+        }
+        self.recently_finished.push_back(hash);
+    }
+
+    pub(crate) fn was_recently_requested(&self, hash: &BlockHash) -> bool {
+        self.recently_finished.contains(hash)
     }
 
     #[cfg(test)]
@@ -322,6 +339,28 @@ mod test {
         queue.pop();
         queue.remove(&[hash_1]);
         assert_eq!(queue.in_flight(), vec![hash_2]);
+        assert!(matches!(queue.process_block(&hash_1), ProcessBlockResponse::LateResponse));
         assert_eq!(queue.pop(), Some((hash_3, None)));
+    }
+
+    #[test]
+    fn recent_responses_are_bounded_and_evicted_blocks_can_be_requested_again() {
+        use bitcoin::hashes::Hash;
+        let mut queue = BlockQueue::new(Duration::from_secs(5));
+        let oldest = BlockHash::all_zeros();
+        for index in 0..=RECENT_REQUESTS {
+            let mut bytes = [0; 32];
+            bytes[..4].copy_from_slice(&(index as u32).to_le_bytes());
+            let hash = BlockHash::from_byte_array(bytes);
+            queue.add(hash.dummy_request());
+            assert_eq!(queue.pop(), Some((hash, None)));
+            assert!(matches!(queue.process_block(&hash), ProcessBlockResponse::Accepted { .. }));
+            assert!(queue.was_recently_requested(&hash));
+        }
+        assert_eq!(queue.recently_finished.len(), RECENT_REQUESTS);
+        assert!(matches!(queue.process_block(&oldest), ProcessBlockResponse::UnknownHash));
+        queue.add(oldest.dummy_request());
+        assert_eq!(queue.pop(), Some((oldest, None)));
+        assert!(matches!(queue.process_block(&oldest), ProcessBlockResponse::Accepted { .. }));
     }
 }
