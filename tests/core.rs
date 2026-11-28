@@ -636,6 +636,47 @@ async fn reorg_larger_than_header_batch_syncs_to_tip() {
     rpc.stop().unwrap();
 }
 
+fn fund_output(rpc: &bitcoind::Client, address: &Address, amount: Amount) -> (OutPoint, TxOut) {
+    let txid = rpc
+        .send_to_address(address, amount)
+        .unwrap()
+        .txid()
+        .unwrap();
+    let funding = rpc
+        .get_raw_transaction(txid)
+        .unwrap()
+        .transaction()
+        .unwrap();
+    let script = address.script_pubkey();
+    let (index, output) = funding
+        .output
+        .into_iter()
+        .enumerate()
+        .find(|(_, output)| output.script_pubkey == script && output.value == amount)
+        .expect("funding transaction did not contain the requested output");
+    (
+        OutPoint {
+            txid,
+            vout: index.try_into().unwrap(),
+        },
+        output,
+    )
+}
+
+async fn wait_for_mempool(rpc: &bitcoind::Client, expected: &[bitcoin::Txid]) {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let mempool = rpc.get_raw_mempool().unwrap().into_model().unwrap().0;
+            if expected.iter().all(|txid| mempool.contains(txid)) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("broadcast transactions did not reach the regtest mempool");
+}
+
 #[tokio::test]
 async fn tx_can_broadcast() {
     setup_debug_output();
@@ -655,19 +696,7 @@ async fn tx_can_broadcast() {
     println!("Mining blocks to an internal address...");
     let miner = rpc.new_address().unwrap();
     mine_blocks(rpc, &miner, 110, 10).await;
-    let tx_info = rpc
-        .send_to_address(&send_to_this_address, amount_to_us)
-        .unwrap();
-    // Find the vout that the address owns
-    let txid = tx_info.txid().unwrap();
-    println!("Sent to {send_to_this_address}");
-    let tx_details = rpc.get_transaction(txid).unwrap().details;
-    let (vout, amt) = tx_details
-        .iter()
-        .find(|detail| detail.address.eq(&send_to_this_address.to_string()))
-        .map(|detail| (detail.vout, detail.amount))
-        .unwrap();
-    println!("{amt} Bitcoin locked at {vout} vout in {txid}");
+    let (outpoint, prevout) = fund_output(rpc, &send_to_this_address, amount_to_us);
     // Build a transaction that Regtest does not know about
     let bytes = b"Am I spam?";
     let op_return = ScriptBuf::new_op_return(bytes);
@@ -675,7 +704,6 @@ async fn tx_can_broadcast() {
         script_pubkey: op_return.clone(),
         value: amount_to_op_return,
     };
-    let outpoint = OutPoint { txid, vout };
     let txin = TxIn {
         previous_output: outpoint,
         script_sig: ScriptBuf::default(),
@@ -691,10 +719,6 @@ async fn tx_can_broadcast() {
     // Sign the transaction, taken from: https://github.com/rust-bitcoin/rust-bitcoin/blob/master/bitcoin/examples/sign-tx-taproot.rs
     let input_index = 0;
     let sighash_type = TapSighashType::Default;
-    let prevout = TxOut {
-        script_pubkey: send_to_this_address.script_pubkey(),
-        value: Amount::from_btc(amt.abs()).unwrap(),
-    };
     let prevouts = vec![prevout];
     let prevouts = Prevouts::All(&prevouts);
     let mut sighasher = SighashCache::new(&mut unsigned_tx);
@@ -724,10 +748,12 @@ async fn tx_can_broadcast() {
         warn_rx: _,
         event_rx: _,
     } = client;
+    let txid = tx.compute_txid();
     tokio::time::timeout(Duration::from_secs(60), requester.submit_package(tx))
         .await
         .unwrap()
         .unwrap();
+    wait_for_mempool(rpc, &[txid]).await;
 }
 
 fn sign_key_spend(unsigned_tx: Transaction, keypair: &Keypair, prevout: TxOut) -> Transaction {
@@ -767,32 +793,13 @@ async fn one_parent_one_child_can_broadcast() {
     let address = Address::p2tr(&secp, internal_key, None, KnownHrp::Regtest);
     let miner = rpc.new_address().unwrap();
     mine_blocks(rpc, &miner, 110, 10).await;
-    let funding_txid = rpc
-        .send_to_address(&address, amount_to_us)
-        .unwrap()
-        .txid()
-        .unwrap();
-    let vout = rpc
-        .get_transaction(funding_txid)
-        .unwrap()
-        .details
-        .iter()
-        .find(|detail| detail.address.eq(&address.to_string()))
-        .map(|detail| detail.vout)
-        .unwrap();
+    let (outpoint, utxo) = fund_output(rpc, &address, amount_to_us);
     mine_blocks(rpc, &miner, 1, 1).await;
-    let utxo = TxOut {
-        script_pubkey: address.script_pubkey(),
-        value: amount_to_us,
-    };
     let unsigned_parent = Transaction {
         version: bitcoin::transaction::Version(3),
         lock_time: absolute::LockTime::ZERO,
         input: vec![TxIn {
-            previous_output: OutPoint {
-                txid: funding_txid,
-                vout,
-            },
+            previous_output: outpoint,
             script_sig: ScriptBuf::default(),
             sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
             witness: Witness::default(),
@@ -837,15 +844,7 @@ async fn one_parent_one_child_can_broadcast() {
         .await
         .unwrap()
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(10), async {
-        while rpc.get_mempool_entry(parent_txid).is_err()
-            || rpc.get_mempool_entry(child_txid).is_err()
-        {
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-    })
-    .await
-    .unwrap();
+    wait_for_mempool(rpc, &[parent_txid, child_txid]).await;
     requester.shutdown().unwrap();
     rpc.stop().unwrap();
 }
