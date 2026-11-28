@@ -411,8 +411,15 @@ mod tests {
         let now = Instant::now();
         race.requested(1.into(), address(1), now);
         race.filters_received(1.into(), 1000);
-        race.batch_done(1.into(), 1000, Duration::from_secs(14), now + Duration::from_secs(14));
-        assert!(race.tick(now + TRIAL_TIMEOUT - Duration::from_secs(1)).is_empty());
+        race.batch_done(
+            1.into(),
+            1000,
+            Duration::from_secs(14),
+            now + Duration::from_secs(14),
+        );
+        assert!(race
+            .tick(now + TRIAL_TIMEOUT - Duration::from_secs(1))
+            .is_empty());
         race.tick(now + TRIAL_TIMEOUT);
         assert!(race.trials.is_empty());
         assert_eq!(race.ranking[0].filters_per_second, 1000.0 / 15.0);
@@ -433,9 +440,13 @@ mod tests {
         let mut race = Race::default();
         let now = Instant::now();
         trial(&mut race, 1, now, 2);
-        assert!(race.tick(now + RACE_TIMEOUT - Duration::from_secs(1)).is_empty());
+        assert!(race
+            .tick(now + RACE_TIMEOUT - Duration::from_secs(1))
+            .is_empty());
         let outcomes = race.tick(now + RACE_TIMEOUT);
-        assert!(matches!(outcomes.as_slice(), [Outcome::Settled { principal, .. }] if principal.peer == 1.into()));
+        assert!(
+            matches!(outcomes.as_slice(), [Outcome::Settled { principal, .. }] if principal.peer == 1.into())
+        );
     }
 
     #[test]

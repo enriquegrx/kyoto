@@ -92,7 +92,9 @@ impl<R: AsyncRead + Send + Sync + Unpin> Reader<R> {
             NetworkMessage::GetCFHeaders(_) => None,
             NetworkMessage::CFHeaders(cf_headers) => Some(ReaderMessage::FilterHeaders(cf_headers)),
             NetworkMessage::GetCFCheckpt(_) => None,
-            NetworkMessage::CFCheckpt(checkpoints) => Some(ReaderMessage::FilterCheckpoints(checkpoints)),
+            NetworkMessage::CFCheckpt(checkpoints) => {
+                Some(ReaderMessage::FilterCheckpoints(checkpoints))
+            }
             // Compact Block Relay is enabled with 70014
             NetworkMessage::SendCmpct(_) => None,
             NetworkMessage::CmpctBlock(_) => None,

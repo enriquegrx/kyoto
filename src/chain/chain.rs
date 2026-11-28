@@ -404,9 +404,9 @@ impl Chain {
         // filter header does not hold up the filters below it.
         let tip = self.last_contiguous_cf_header()?;
         let header_chain = &self.header_chain;
-        let batch = self
-            .filter_batches
-            .assign(peer, next, tip, |height| header_chain.block_hash_at_height(height))?;
+        let batch = self.filter_batches.assign(peer, next, tip, |height| {
+            header_chain.block_hash_at_height(height)
+        })?;
         Some(GetCFilters {
             filter_type: self.filter_type.into(),
             start_height: batch.start,
@@ -452,7 +452,11 @@ impl Chain {
 
     // The requests `peer` should send next for filter headers, by checkpoints. Empty once the
     // headers are synced one batch at a time (see `next_cf_header_message`).
-    pub(crate) fn cf_header_requests(&mut self, peer: PeerId, now: Instant) -> Vec<CfHeaderRequest> {
+    pub(crate) fn cf_header_requests(
+        &mut self,
+        peer: PeerId,
+        now: Instant,
+    ) -> Vec<CfHeaderRequest> {
         if self.is_cf_headers_synced() {
             return Vec::new();
         }
@@ -469,9 +473,10 @@ impl Chain {
                 ..
             } => {
                 if now.duration_since(*since) >= CHECKPOINT_TIMEOUT {
-                    self.dialog.send_warning(crate::Warning::UnexpectedSyncError {
-                        warning: "Peers did not agree on filter checkpoints in time".into(),
-                    });
+                    self.dialog
+                        .send_warning(crate::Warning::UnexpectedSyncError {
+                            warning: "Peers did not agree on filter checkpoints in time".into(),
+                        });
                     self.cf_plan = CfPlan::Sequential { started: false };
                     return Vec::new();
                 }
@@ -567,7 +572,12 @@ impl Chain {
     }
 
     // Handle the filter checkpoints of `peer`.
-    pub(crate) fn sync_cf_checkpoints(&mut self, peer: PeerId, voter: FilterVoter, checkpoints: CFCheckpt) {
+    pub(crate) fn sync_cf_checkpoints(
+        &mut self,
+        peer: PeerId,
+        voter: FilterVoter,
+        checkpoints: CFCheckpt,
+    ) {
         let CfPlan::Checkpoints {
             stop,
             stop_hash,
@@ -595,16 +605,21 @@ impl Chain {
                 };
             }
             Vote::Conflict => {
-                self.dialog.send_warning(crate::Warning::UnexpectedSyncError {
-                    warning: "Peers sent different filter checkpoints".into(),
-                });
+                self.dialog
+                    .send_warning(crate::Warning::UnexpectedSyncError {
+                        warning: "Peers sent different filter checkpoints".into(),
+                    });
                 self.cf_plan = CfPlan::Sequential { started: false };
             }
         }
     }
 
     // Handle a range of filter headers from `peer`, requested by checkpoints.
-    pub(crate) fn sync_cf_header_range(&mut self, peer: PeerId, cf_headers: CFHeaders) -> RangeCheck {
+    pub(crate) fn sync_cf_header_range(
+        &mut self,
+        peer: PeerId,
+        cf_headers: CFHeaders,
+    ) -> RangeCheck {
         let CfPlan::Ranges(ranges) = &mut self.cf_plan else {
             return RangeCheck::Unrequested;
         };
@@ -613,10 +628,8 @@ impl Chain {
             return RangeCheck::Unrequested;
         };
         let mut batch = CFHeaderBatch::new(cf_headers);
-        let (Some(last), Some(start)) = (
-            batch.last_header(),
-            (stop + 1).checked_sub(batch.len()),
-        ) else {
+        let (Some(last), Some(start)) = (batch.last_header(), (stop + 1).checked_sub(batch.len()))
+        else {
             return RangeCheck::Unrequested;
         };
         let check = ranges.receive(peer, start, stop, *batch.prev_header(), last);
@@ -658,7 +671,9 @@ enum CfPlan {
     // Downloading ranges between agreed checkpoints.
     Ranges(Ranges),
     // One batch at a time, agreed by every required peer.
-    Sequential { started: bool },
+    Sequential {
+        started: bool,
+    },
 }
 
 /// A request for filter headers, by checkpoints.
@@ -846,7 +861,8 @@ mod tests {
         let first = group("192.0.2.1");
         let neighbor = group("192.0.2.2");
         let independent = group("198.51.100.1");
-        let mapped = FilterVoter::group(&AddrV2::Ipv6("::ffff:192.0.2.9".parse().unwrap())).unwrap();
+        let mapped =
+            FilterVoter::group(&AddrV2::Ipv6("::ffff:192.0.2.9".parse().unwrap())).unwrap();
         let scenario = load_scenario();
         let mut chain = new_regtest(base_block(), 2);
         chain.sync_chain(scenario.most_work_headers()).unwrap();
@@ -858,11 +874,17 @@ mod tests {
             filter_hashes: scenario.n_most_work_filter_hashes(5),
         };
         for voter in [first, neighbor, mapped] {
-            assert_eq!(chain.sync_cf_headers(voter, headers.clone()).unwrap(), CFHeaderChanges::AddedToQueue);
+            assert_eq!(
+                chain.sync_cf_headers(voter, headers.clone()).unwrap(),
+                CFHeaderChanges::AddedToQueue
+            );
             assert!(!chain.is_cf_headers_synced());
             assert!(chain.next_filter_message(1.into()).is_none());
         }
-        assert_eq!(chain.sync_cf_headers(independent, headers).unwrap(), CFHeaderChanges::Extended);
+        assert_eq!(
+            chain.sync_cf_headers(independent, headers).unwrap(),
+            CFHeaderChanges::Extended
+        );
         assert!(chain.next_filter_message(1.into()).is_some());
     }
 
@@ -920,12 +942,27 @@ mod tests {
         let filters = scenario.filters();
 
         // The second peer answers first: nothing is delivered yet.
-        assert!(!chain.sync_filter(2.into(), filters[2].clone()).unwrap().was_last_in_batch);
-        assert!(chain.sync_filter(2.into(), filters[3].clone()).unwrap().was_last_in_batch);
+        assert!(
+            !chain
+                .sync_filter(2.into(), filters[2].clone())
+                .unwrap()
+                .was_last_in_batch
+        );
+        assert!(
+            chain
+                .sync_filter(2.into(), filters[3].clone())
+                .unwrap()
+                .was_last_in_batch
+        );
         assert!(events.try_recv().is_err());
 
         chain.sync_filter(1.into(), filters[0].clone()).unwrap();
-        assert!(chain.sync_filter(1.into(), filters[1].clone()).unwrap().was_last_in_batch);
+        assert!(
+            chain
+                .sync_filter(1.into(), filters[1].clone())
+                .unwrap()
+                .was_last_in_batch
+        );
         let third = chain.next_filter_message(1.into()).unwrap();
         assert_eq!(third.start_height, first.start_height + 4);
         chain.sync_filter(1.into(), filters[4].clone()).unwrap();
@@ -965,7 +1002,9 @@ mod tests {
             .unwrap();
         let original = chain.next_filter_message(0.into()).unwrap();
         let mut filters = scenario.filters().into_iter();
-        chain.sync_filter(0.into(), filters.next().unwrap()).unwrap();
+        chain
+            .sync_filter(0.into(), filters.next().unwrap())
+            .unwrap();
 
         chain.sync_chain(scenario.most_work_headers()).unwrap();
         let previous_filter_header = chain
@@ -1062,7 +1101,12 @@ mod tests {
             block_hash: stale_hash,
             filter: stale.filter.0.clone(),
         };
-        assert!(!chain.sync_filter(0.into(), stale_filter).unwrap().was_last_in_batch);
+        assert!(
+            !chain
+                .sync_filter(0.into(), stale_filter)
+                .unwrap()
+                .was_last_in_batch
+        );
         for filter in filters {
             chain.sync_filter(0.into(), filter).unwrap();
         }
@@ -1179,9 +1223,19 @@ mod tests {
         assert!(!chain.is_filters_synced());
         let (last, rest) = filters.split_last().unwrap();
         for filter in rest {
-            assert!(!chain.sync_filter(0.into(), filter.clone()).unwrap().was_last_in_batch);
+            assert!(
+                !chain
+                    .sync_filter(0.into(), filter.clone())
+                    .unwrap()
+                    .was_last_in_batch
+            );
         }
-        assert!(chain.sync_filter(0.into(), last.clone()).unwrap().was_last_in_batch);
+        assert!(
+            chain
+                .sync_filter(0.into(), last.clone())
+                .unwrap()
+                .was_last_in_batch
+        );
         assert!(chain.is_filters_synced());
     }
 
@@ -1208,11 +1262,14 @@ mod tests {
         assert!(chain.is_cf_headers_synced());
         chain.next_filter_message(0.into()).unwrap();
         let mismatch_filter = scenario.filters().first().unwrap().filter.clone();
-        let sync_filter_1 = chain.sync_filter(0.into(), CFilter {
-            filter_type: 0x00,
-            block_hash: scenario.last_block_hash(),
-            filter: mismatch_filter,
-        });
+        let sync_filter_1 = chain.sync_filter(
+            0.into(),
+            CFilter {
+                filter_type: 0x00,
+                block_hash: scenario.last_block_hash(),
+                filter: mismatch_filter,
+            },
+        );
         assert!(sync_filter_1.is_err());
         let good_filter = scenario.filters().first().unwrap().clone();
         let sync_filter_1 = chain.sync_filter(0.into(), good_filter);
@@ -1506,11 +1563,14 @@ mod tests {
         assert!(cf_header_sync_res.is_ok());
         assert_eq!(cf_header_sync_res.unwrap(), CFHeaderChanges::Extended);
         chain.next_filter_message(0.into()).unwrap();
-        let sync_filter_1 = chain.sync_filter(0.into(), CFilter {
-            filter_type: 0x00,
-            block_hash: block_1.block_hash(),
-            filter: filter_1,
-        });
+        let sync_filter_1 = chain.sync_filter(
+            0.into(),
+            CFilter {
+                filter_type: 0x00,
+                block_hash: block_1.block_hash(),
+                filter: filter_1,
+            },
+        );
         assert!(sync_filter_1.is_ok());
         // Reorganize the blocks
         let header_batch = vec![new_block_4, block_5];
@@ -1544,17 +1604,23 @@ mod tests {
         let cf_header_sync_res = chain.sync_cf_headers(1.into(), cf_headers);
         assert!(cf_header_sync_res.is_ok());
         assert_eq!(cf_header_sync_res.unwrap(), CFHeaderChanges::Extended);
-        let sync_filter_4 = chain.sync_filter(0.into(), CFilter {
-            filter_type: 0x00,
-            block_hash: block_4.block_hash(),
-            filter: filter_4,
-        });
+        let sync_filter_4 = chain.sync_filter(
+            0.into(),
+            CFilter {
+                filter_type: 0x00,
+                block_hash: block_4.block_hash(),
+                filter: filter_4,
+            },
+        );
         assert!(sync_filter_4.is_err());
-        let sync_filter_4 = chain.sync_filter(0.into(), CFilter {
-            filter_type: 0x00,
-            block_hash: new_block_4.block_hash(),
-            filter: new_filter_4,
-        });
+        let sync_filter_4 = chain.sync_filter(
+            0.into(),
+            CFilter {
+                filter_type: 0x00,
+                block_hash: new_block_4.block_hash(),
+                filter: new_filter_4,
+            },
+        );
         assert!(sync_filter_4.is_ok());
     }
 

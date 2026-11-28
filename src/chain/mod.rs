@@ -2,9 +2,8 @@
 //!
 //! Notably, [`checkpoints`] contains known Bitcoin block hashes and heights with significant work, so Kyoto nodes do not have to sync from genesis.
 pub(crate) mod batches;
-pub(crate) mod cf_ranges;
-pub(crate) mod race;
 pub(crate) mod block_queue;
+pub(crate) mod cf_ranges;
 #[allow(clippy::module_inception)]
 pub(crate) mod chain;
 /// Expected block header checkpoints and corresponding structure.
@@ -13,11 +12,12 @@ pub mod checkpoints;
 #[allow(dead_code)]
 pub(crate) mod error;
 pub(crate) mod graph;
+pub(crate) mod race;
 
 use std::collections::VecDeque;
 
-use bitcoin::constants::SUBSIDY_HALVING_INTERVAL;
 use bitcoin::consensus::encode::{Decodable, VarInt};
+use bitcoin::constants::SUBSIDY_HALVING_INTERVAL;
 use bitcoin::hashes::{sha256d, Hash};
 use bitcoin::Amount;
 use bitcoin::{
@@ -280,9 +280,8 @@ impl Filter {
     ) -> Result<bool, bitcoin::bip158::Error> {
         // The underlying matcher treats an unreadable count as an empty filter.
         let mut body = self.block_filter.content.as_slice();
-        let VarInt(count) = VarInt::consensus_decode(&mut body).map_err(|err| {
-            bitcoin::io::Error::new(bitcoin::io::ErrorKind::InvalidData, err)
-        })?;
+        let VarInt(count) = VarInt::consensus_decode(&mut body)
+            .map_err(|err| bitcoin::io::Error::new(bitcoin::io::ErrorKind::InvalidData, err))?;
         // A basic filter has a 32-bit element count. Each Golomb-Rice code needs
         // at least a unary terminator and the 19 bits of its remainder.
         if count > u64::from(u32::MAX) || (count * 20).div_ceil(8) > body.len() as u64 {

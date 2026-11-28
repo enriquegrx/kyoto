@@ -125,7 +125,10 @@ impl FilterBatches {
             batch.requested_at = now;
             return Some(batch.clone());
         }
-        let start = self.assigned_until.unwrap_or(next_deliver).max(next_deliver);
+        let start = self
+            .assigned_until
+            .unwrap_or(next_deliver)
+            .max(next_deliver);
         if start <= tip
             && start < next_deliver + BATCHES_AHEAD * (self.batch_size + 1)
             && self.fits_ahead()
@@ -192,7 +195,12 @@ impl FilterBatches {
             .values()
             .skip(1)
             .map(|batch| {
-                let next = batch.expected.values().min().copied().unwrap_or(batch.start);
+                let next = batch
+                    .expected
+                    .values()
+                    .min()
+                    .copied()
+                    .unwrap_or(batch.start);
                 batch.stop + 1 - next
             })
             .sum();
@@ -299,10 +307,16 @@ mod tests {
         let mut batches = FilterBatches::default();
         batches.assign(1.into(), 0, 1, hash).unwrap();
         assert_eq!(batches.receive(1.into(), 1), Received::OutOfOrder);
-        assert_eq!(batches.receive(1.into(), 0), Received::InOrder { last: false });
+        assert_eq!(
+            batches.receive(1.into(), 0),
+            Received::InOrder { last: false }
+        );
         assert_eq!(batches.receive(1.into(), 0), Received::Replayed);
         assert_eq!(batches.receive(2.into(), 1), Received::Unrequested);
-        assert_eq!(batches.receive(1.into(), 1), Received::InOrder { last: true });
+        assert_eq!(
+            batches.receive(1.into(), 1),
+            Received::InOrder { last: true }
+        );
         assert!(batches.batch_of(1.into()).is_none());
     }
 
@@ -324,9 +338,13 @@ mod tests {
         for peer in 0..BATCHES_AHEAD {
             assert!(batches.assign(peer.into(), 0, 1_000_000, hash).is_some());
         }
-        assert!(batches.assign(BATCHES_AHEAD.into(), 0, 1_000_000, hash).is_none());
+        assert!(batches
+            .assign(BATCHES_AHEAD.into(), 0, 1_000_000, hash)
+            .is_none());
         // Delivering the lowest batch moves the window.
-        let next = batches.assign(BATCHES_AHEAD.into(), 1000, 1_000_000, hash).unwrap();
+        let next = batches
+            .assign(BATCHES_AHEAD.into(), 1000, 1_000_000, hash)
+            .unwrap();
         assert_eq!(next.start, BATCHES_AHEAD * 1000);
     }
 
@@ -365,12 +383,21 @@ mod tests {
         let size = BUFFER_BUDGET / 2 / 1000 - 1000;
         batches.assign(0.into(), 0, 1_000_000, hash).unwrap();
         batches.note_filter_size(size);
-        assert_eq!(range(&batches.assign(1.into(), 0, 1_000_000, hash).unwrap()), (1000, 1999));
-        assert_eq!(range(&batches.assign(2.into(), 0, 1_000_000, hash).unwrap()), (2000, 2999));
+        assert_eq!(
+            range(&batches.assign(1.into(), 0, 1_000_000, hash).unwrap()),
+            (1000, 1999)
+        );
+        assert_eq!(
+            range(&batches.assign(2.into(), 0, 1_000_000, hash).unwrap()),
+            (2000, 2999)
+        );
         assert!(batches.assign(3.into(), 0, 1_000_000, hash).is_none());
         // The idle peer still helps with the lowest batch once it is slow.
         batches.age(0, HELP_AFTER);
-        assert_eq!(range(&batches.assign(3.into(), 0, 1_000_000, hash).unwrap()), (0, 999));
+        assert_eq!(
+            range(&batches.assign(3.into(), 0, 1_000_000, hash).unwrap()),
+            (0, 999)
+        );
     }
 
     #[test]

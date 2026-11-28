@@ -1,7 +1,4 @@
-use std::{
-    collections::VecDeque,
-    time::Duration,
-};
+use std::{collections::VecDeque, time::Duration};
 
 use bitcoin::BlockHash;
 use tokio::{sync::oneshot, time::Instant};
@@ -92,7 +89,11 @@ impl BlockQueue {
     pub(crate) fn remove(&mut self, hashes: &[BlockHash]) {
         self.queue.retain(|request| !hashes.contains(&request.hash));
         for hash in hashes {
-            if let Some(index) = self.in_flight.iter().position(|(request, _)| request.hash == *hash) {
+            if let Some(index) = self
+                .in_flight
+                .iter()
+                .position(|(request, _)| request.hash == *hash)
+            {
                 self.in_flight.swap_remove(index);
                 self.remember(*hash);
             }
@@ -201,17 +202,11 @@ mod test {
         assert_eq!(queue.queue.len(), 4);
         assert_eq!(queue.pop(), Some((hash_1, None)));
         assert_eq!(queue.pop(), None);
-        assert_eq!(
-            queue.in_flight(),
-            vec![hash_1]
-        );
+        assert_eq!(queue.in_flight(), vec![hash_1]);
         queue.process_block(&hash_1);
         assert!(queue.in_flight().is_empty());
         assert_eq!(queue.pop(), Some((hash_2, None)));
-        assert_eq!(
-            queue.in_flight(),
-            vec![hash_2]
-        );
+        assert_eq!(queue.in_flight(), vec![hash_2]);
         queue.process_block(&hash_2);
         assert_eq!(queue.pop(), Some((hash_3, None)));
         assert!(!queue.complete());
@@ -237,17 +232,11 @@ mod test {
         assert_eq!(queue.pop(), Some((hash_1, None)));
         tokio::time::sleep(Duration::from_secs(6)).await;
         assert_eq!(queue.pop(), Some((hash_1, None)));
-        assert_eq!(
-            queue.in_flight(),
-            vec![hash_1]
-        );
+        assert_eq!(queue.in_flight(), vec![hash_1]);
         queue.process_block(&hash_1);
         assert!(queue.in_flight().is_empty());
         assert_eq!(queue.pop(), Some((hash_2, None)));
-        assert_eq!(
-            queue.in_flight(),
-            vec![hash_2]
-        );
+        assert_eq!(queue.in_flight(), vec![hash_2]);
         queue.process_block(&hash_2);
         assert_eq!(queue.pop(), Some((hash_3, None)));
         assert!(!queue.complete());
@@ -276,10 +265,7 @@ mod test {
         queue.add(hash_1.dummy_request());
         assert_eq!(queue.queue.len(), 4);
         assert_eq!(queue.pop(), Some((hash_1, None)));
-        assert_eq!(
-            queue.in_flight(),
-            vec![hash_1]
-        );
+        assert_eq!(queue.in_flight(), vec![hash_1]);
         queue.remove(&[hash_1]);
         assert!(queue.in_flight().is_empty());
         queue.remove(&[hash_2]);
@@ -339,7 +325,10 @@ mod test {
         queue.pop();
         queue.remove(&[hash_1]);
         assert_eq!(queue.in_flight(), vec![hash_2]);
-        assert!(matches!(queue.process_block(&hash_1), ProcessBlockResponse::LateResponse));
+        assert!(matches!(
+            queue.process_block(&hash_1),
+            ProcessBlockResponse::LateResponse
+        ));
         assert_eq!(queue.pop(), Some((hash_3, None)));
     }
 
@@ -354,13 +343,22 @@ mod test {
             let hash = BlockHash::from_byte_array(bytes);
             queue.add(hash.dummy_request());
             assert_eq!(queue.pop(), Some((hash, None)));
-            assert!(matches!(queue.process_block(&hash), ProcessBlockResponse::Accepted { .. }));
+            assert!(matches!(
+                queue.process_block(&hash),
+                ProcessBlockResponse::Accepted { .. }
+            ));
             assert!(queue.was_recently_requested(&hash));
         }
         assert_eq!(queue.recently_finished.len(), RECENT_REQUESTS);
-        assert!(matches!(queue.process_block(&oldest), ProcessBlockResponse::UnknownHash));
+        assert!(matches!(
+            queue.process_block(&oldest),
+            ProcessBlockResponse::UnknownHash
+        ));
         queue.add(oldest.dummy_request());
         assert_eq!(queue.pop(), Some((oldest, None)));
-        assert!(matches!(queue.process_block(&oldest), ProcessBlockResponse::Accepted { .. }));
+        assert!(matches!(
+            queue.process_block(&oldest),
+            ProcessBlockResponse::Accepted { .. }
+        ));
     }
 }

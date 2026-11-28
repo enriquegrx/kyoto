@@ -92,8 +92,9 @@ pub use {
 
 #[doc(inline)]
 pub use bitcoin::{
-    bip158::BlockFilter, bip158::FilterHeader, block::Header, p2p::address::AddrV2, p2p::message_network::RejectReason,
-    p2p::ServiceFlags, Block, BlockHash, FeeRate, Network, ScriptBuf, Transaction, Wtxid,
+    bip158::BlockFilter, bip158::FilterHeader, block::Header, p2p::address::AddrV2,
+    p2p::message_network::RejectReason, p2p::ServiceFlags, Block, BlockHash, FeeRate, Network,
+    ScriptBuf, Transaction, Wtxid,
 };
 
 pub extern crate tokio;
@@ -714,13 +715,16 @@ mod indexed_filter_tests {
     fn distinguishes_a_valid_empty_filter_from_missing_data() {
         let block = genesis_block(Network::Regtest);
         let script = &block.txdata[0].output[0].script_pubkey;
-        let indexed = |data| IndexedFilter::new(0, block.header, Filter::new(data, block.block_hash()));
+        let indexed =
+            |data| IndexedFilter::new(0, block.header, Filter::new(data, block.block_hash()));
         let empty = indexed(vec![0]);
         let unavailable = indexed(Vec::new());
 
         assert!(!empty.try_contains_any(std::iter::once(script)).unwrap());
         assert!(!empty.contains_any(std::iter::once(script)));
-        assert!(unavailable.try_contains_any(std::iter::once(script)).is_err());
+        assert!(unavailable
+            .try_contains_any(std::iter::once(script))
+            .is_err());
         assert!(unavailable.contains_any(std::iter::once(script)));
     }
 }

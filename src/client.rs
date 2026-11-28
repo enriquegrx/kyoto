@@ -1,6 +1,6 @@
+use bitcoin::bip158::FilterHeader;
 use bitcoin::p2p::address::AddrV2;
 use bitcoin::p2p::ServiceFlags;
-use bitcoin::bip158::FilterHeader;
 use bitcoin::{Amount, Transaction, Wtxid};
 use bitcoin::{BlockHash, FeeRate};
 use tokio::sync::mpsc;
@@ -261,7 +261,10 @@ impl Requester {
     /// # Errors
     ///
     /// If the node has stopped running.
-    pub async fn get_filter_header(&self, height: u32) -> Result<Option<FilterHeader>, ClientError> {
+    pub async fn get_filter_header(
+        &self,
+        height: u32,
+    ) -> Result<Option<FilterHeader>, ClientError> {
         let (tx, rx) = tokio::sync::oneshot::channel::<Option<FilterHeader>>();
         let request = ClientRequest::new(height, tx);
         self.ntx

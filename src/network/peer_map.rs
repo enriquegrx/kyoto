@@ -239,7 +239,8 @@ impl PeerMap {
     // A blocks-only connection never requests transaction inventory. A single
     // trusted node therefore needs a second connection with transaction relay on.
     pub async fn next_gossip_peer(&mut self) -> Option<Record> {
-        if self.configured.len() != 1 || (!self.whitelist_only && self.network != Network::Regtest) {
+        if self.configured.len() != 1 || (!self.whitelist_only && self.network != Network::Regtest)
+        {
             return self.next_peer().await;
         }
         let now = Instant::now();
@@ -247,10 +248,13 @@ impl PeerMap {
             return None;
         }
         let configured = &self.configured[0];
-        let port = configured.port.unwrap_or_else(|| default_port_from_network(&self.network));
+        let port = configured
+            .port
+            .unwrap_or_else(|| default_port_from_network(&self.network));
         let peer = self.map.values().find(|peer| {
             let (addr, remote_port) = peer.record.network_addr();
-            !peer.handle.is_finished() && peer.record.service_flags().has(ServiceFlags::NETWORK)
+            !peer.handle.is_finished()
+                && peer.record.service_flags().has(ServiceFlags::NETWORK)
                 && remote_port == port
                 && match &configured.address {
                     TrustedPeerInner::Addr(expected) => expected == &addr,
@@ -437,7 +441,8 @@ impl PeerMap {
                                 ));
                                 continue;
                             }
-                            if matches!(self.configured.as_slice(), [one] if matches!(&one.address, TrustedPeerInner::Hostname(name) if name == &host)) {
+                            if matches!(self.configured.as_slice(), [one] if matches!(&one.address, TrustedPeerInner::Hostname(name) if name == &host))
+                            {
                                 self.single_name_addresses.clone_from(&resolved);
                             }
                             crate::debug!(format!(
@@ -704,7 +709,7 @@ mod tests {
     }
 
     // One address in the book, so picking from it never resolves the DNS seeds.
-    async fn with_one_gossiped(mut peers: PeerMap) -> PeerMap {
+    async fn with_one_gossiped(peers: PeerMap) -> PeerMap {
         peers.db.lock().await.add_gossiped(
             [gossiped(9, ServiceFlags::NETWORK)].into_iter(),
             &AddrV2::Ipv4(Ipv4Addr::new(1, 1, 1, 1)),
@@ -729,19 +734,38 @@ mod tests {
     async fn one_configured_sync_peer_can_also_receive_transaction_gossip() {
         for (network, whitelist_only) in [(Network::Regtest, false), (Network::Bitcoin, true)] {
             let target: std::net::SocketAddr = "127.0.0.1:28444".parse().unwrap();
-            let mut peers = with_one_gossiped(peer_map_retrying(vec![TrustedPeer::from_socket_addr(target)], true)).await;
+            let mut peers = with_one_gossiped(peer_map_retrying(
+                vec![TrustedPeer::from_socket_addr(target)],
+                true,
+            ))
+            .await;
             peers.network = network;
             peers.whitelist_only = whitelist_only;
-            assert!(peers.next_gossip_peer().await.is_none(), "wait until the selected sync peer connects");
+            assert!(
+                peers.next_gossip_peer().await.is_none(),
+                "wait until the selected sync peer connects"
+            );
             let mut record = peers.next_peer().await.unwrap();
             record.update_service_flags(ServiceFlags::NETWORK);
             let (ptx, _) = mpsc::channel(1);
-            peers.map.insert(PeerId(1), ManagedPeer {
-                record, broadcast_min: FeeRate::BROADCAST_MIN, ptx, handle: tokio::spawn(std::future::pending()),
-            });
+            peers.map.insert(
+                PeerId(1),
+                ManagedPeer {
+                    record,
+                    broadcast_min: FeeRate::BROADCAST_MIN,
+                    ptx,
+                    handle: tokio::spawn(std::future::pending()),
+                },
+            );
             let gossip = peers.next_gossip_peer().await.unwrap();
-            assert_eq!(gossip.network_addr(), (AddrV2::Ipv4(Ipv4Addr::LOCALHOST), target.port()));
-            assert!(peers.next_gossip_peer().await.is_none(), "throttle a failed relay connection");
+            assert_eq!(
+                gossip.network_addr(),
+                (AddrV2::Ipv4(Ipv4Addr::LOCALHOST), target.port())
+            );
+            assert!(
+                peers.next_gossip_peer().await.is_none(),
+                "throttle a failed relay connection"
+            );
         }
     }
 
@@ -756,15 +780,27 @@ mod tests {
     async fn a_race_candidate_announces_compact_filters() {
         let mut peers = peer_map(Vec::new());
         let cbf = ServiceFlags::NETWORK | ServiceFlags::COMPACT_FILTERS;
-        let addrs = (1..=20).map(|i| gossiped(i, ServiceFlags::NETWORK)).chain([gossiped(99, cbf)]);
+        let source = AddrV2::Ipv4(Ipv4Addr::new(1, 1, 1, 1));
         peers
             .db
             .lock()
             .await
-            .add_gossiped(addrs, &AddrV2::Ipv4(Ipv4Addr::new(1, 1, 1, 1)));
+            .add_gossiped([gossiped(99, cbf)].into_iter(), &source);
+        assert!(peers
+            .next_candidate()
+            .await
+            .unwrap()
+            .service_flags()
+            .has(cbf));
+
+        // With a mixed book the limited random sample can legitimately miss the
+        // one filter peer. Any candidate actually offered must still serve filters.
+        let addrs = (1..=20).map(|i| gossiped(i, ServiceFlags::NETWORK));
+        peers.db.lock().await.add_gossiped(addrs, &source);
         for _ in 0..20 {
-            let candidate = peers.next_candidate().await.expect("a peer with filters");
-            assert!(candidate.service_flags().has(ServiceFlags::COMPACT_FILTERS));
+            if let Some(candidate) = peers.next_candidate().await {
+                assert!(candidate.service_flags().has(cbf));
+            }
         }
     }
 

@@ -51,7 +51,9 @@ impl CheckpointVotes {
     }
 
     pub(crate) fn vote(&mut self, peer: FilterVoter, checkpoints: Vec<FilterHeader>) -> Vote {
-        let (expected, peers) = self.answer.get_or_insert_with(|| (checkpoints.clone(), Vec::new()));
+        let (expected, peers) = self
+            .answer
+            .get_or_insert_with(|| (checkpoints.clone(), Vec::new()));
         if *expected != checkpoints {
             return Vote::Conflict;
         }
@@ -247,7 +249,9 @@ mod tests {
 
     // Checkpoints at 1,000 .. count * 1,000, each standing for its height.
     fn checkpoints(count: u32) -> Vec<FilterHeader> {
-        (1..=count).map(|i| header(i * CHECKPOINT_INTERVAL)).collect()
+        (1..=count)
+            .map(|i| header(i * CHECKPOINT_INTERVAL))
+            .collect()
     }
 
     #[test]
@@ -256,7 +260,10 @@ mod tests {
         assert_eq!(votes.vote(1.into(), checkpoints(3)), Vote::Waiting);
         // The same peer twice does not count twice.
         assert_eq!(votes.vote(1.into(), checkpoints(3)), Vote::Waiting);
-        assert_eq!(votes.vote(2.into(), checkpoints(3)), Vote::Agreed(checkpoints(3)));
+        assert_eq!(
+            votes.vote(2.into(), checkpoints(3)),
+            Vote::Agreed(checkpoints(3))
+        );
     }
 
     #[test]
@@ -271,9 +278,18 @@ mod tests {
         use bitcoin::p2p::address::AddrV2;
         let group = |s: &str| FilterVoter::group(&AddrV2::Ipv6(s.parse().unwrap())).unwrap();
         let mut votes = CheckpointVotes::new(2);
-        assert_eq!(votes.vote(group("2001:db8:1::1"), checkpoints(2)), Vote::Waiting);
-        assert_eq!(votes.vote(group("2001:db8:ffff::2"), checkpoints(2)), Vote::Waiting);
-        assert_eq!(votes.vote(group("2001:db9::3"), checkpoints(2)), Vote::Agreed(checkpoints(2)));
+        assert_eq!(
+            votes.vote(group("2001:db8:1::1"), checkpoints(2)),
+            Vote::Waiting
+        );
+        assert_eq!(
+            votes.vote(group("2001:db8:ffff::2"), checkpoints(2)),
+            Vote::Waiting
+        );
+        assert_eq!(
+            votes.vote(group("2001:db9::3"), checkpoints(2)),
+            Vote::Agreed(checkpoints(2))
+        );
     }
 
     #[test]
@@ -324,7 +340,13 @@ mod tests {
         let (start, stop) = ranges.assign(1.into(), now).unwrap();
         assert_eq!((start, stop), (0, 1_000));
         // The filter header before the genesis block is zero.
-        let check = ranges.receive(1.into(), start, stop, FilterHeader::all_zeros(), header(1_000));
+        let check = ranges.receive(
+            1.into(),
+            start,
+            stop,
+            FilterHeader::all_zeros(),
+            header(1_000),
+        );
         assert_eq!(check, RangeCheck::Accepted);
         let (start, stop) = ranges.assign(1.into(), now).unwrap();
         assert_eq!((start, stop), (1_001, 3_000));
@@ -374,7 +396,10 @@ mod tests {
         let mut ranges = Ranges::new(checkpoints(3), 1_001).unwrap();
         ranges.assign(1.into(), now).unwrap();
         assert_eq!(ranges.assign(2.into(), now + HELP_AFTER / 2), None);
-        assert_eq!(ranges.assign(2.into(), now + HELP_AFTER), Some((1_001, 3_000)));
+        assert_eq!(
+            ranges.assign(2.into(), now + HELP_AFTER),
+            Some((1_001, 3_000))
+        );
         // Whoever answers first wins; the other answer is ignored.
         assert_eq!(
             ranges.receive(2.into(), 1_001, 3_000, header(1_000), header(3_000)),
