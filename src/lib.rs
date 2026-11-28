@@ -169,9 +169,20 @@ impl IndexedFilter {
         self.header
     }
 
-    /// Does the filter contain a positive match for any of the provided scripts
-    pub fn contains_any<'a>(&'a self, scripts: impl Iterator<Item = &'a ScriptBuf>) -> bool {
-        self.filter.contains_any(scripts)
+    /// Returns whether the block should be inspected for any of the provided scripts.
+    ///
+    /// A decoding error is treated as a possible match so wallet callers check the
+    /// full block. Use [`Self::try_contains_any`] to handle decoding errors separately.
+    pub fn contains_any<'a>(&self, scripts: impl Iterator<Item = &'a ScriptBuf>) -> bool {
+        self.try_contains_any(scripts).unwrap_or(true)
+    }
+
+    /// Matches scripts against the compact filter, returning decoding errors to the caller.
+    pub fn try_contains_any<'a>(
+        &self,
+        scripts: impl Iterator<Item = &'a ScriptBuf>,
+    ) -> Result<bool, bitcoin::bip158::Error> {
+        self.filter.try_contains_any(scripts)
     }
 
     /// Consume the index and get underlying block filter.
@@ -672,3 +683,42 @@ macro_rules! impl_deserialize {
 
 #[cfg(test)]
 pub(crate) use impl_deserialize;
+
+#[cfg(test)]
+mod indexed_filter_tests {
+    use super::*;
+    use bitcoin::constants::genesis_block;
+
+    #[test]
+    fn matches_genesis_output_and_respects_empty_query() {
+        let block = genesis_block(Network::Regtest);
+        let filter = BlockFilter::new_script_filter(&block, |coin| {
+            Err::<ScriptBuf, _>(bitcoin::bip158::Error::UtxoMissing(*coin))
+        })
+        .unwrap();
+        let indexed = IndexedFilter::new(
+            0,
+            block.header,
+            Filter::new(filter.content, block.block_hash()),
+        );
+        let script = &block.txdata[0].output[0].script_pubkey;
+
+        assert!(indexed.try_contains_any(std::iter::once(script)).unwrap());
+        assert!(indexed.contains_any(std::iter::once(script)));
+        assert!(!indexed.contains_any(std::iter::empty()));
+    }
+
+    #[test]
+    fn distinguishes_a_valid_empty_filter_from_missing_data() {
+        let block = genesis_block(Network::Regtest);
+        let script = &block.txdata[0].output[0].script_pubkey;
+        let indexed = |data| IndexedFilter::new(0, block.header, Filter::new(data, block.block_hash()));
+        let empty = indexed(vec![0]);
+        let unavailable = indexed(Vec::new());
+
+        assert!(!empty.try_contains_any(std::iter::once(script)).unwrap());
+        assert!(!empty.contains_any(std::iter::once(script)));
+        assert!(unavailable.try_contains_any(std::iter::once(script)).is_err());
+        assert!(unavailable.contains_any(std::iter::once(script)));
+    }
+}

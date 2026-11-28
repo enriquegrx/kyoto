@@ -17,6 +17,7 @@ pub(crate) mod graph;
 use std::collections::VecDeque;
 
 use bitcoin::constants::SUBSIDY_HALVING_INTERVAL;
+use bitcoin::consensus::encode::{Decodable, VarInt};
 use bitcoin::hashes::{sha256d, Hash};
 use bitcoin::Amount;
 use bitcoin::{
@@ -273,10 +274,22 @@ impl Filter {
         self.block_hash
     }
 
-    pub fn contains_any<'a>(&'a self, scripts: impl Iterator<Item = &'a ScriptBuf>) -> bool {
+    pub fn try_contains_any<'a>(
+        &self,
+        scripts: impl Iterator<Item = &'a ScriptBuf>,
+    ) -> Result<bool, bitcoin::bip158::Error> {
+        // The underlying matcher treats an unreadable count as an empty filter.
+        let mut body = self.block_filter.content.as_slice();
+        let VarInt(count) = VarInt::consensus_decode(&mut body).map_err(|err| {
+            bitcoin::io::Error::new(bitcoin::io::ErrorKind::InvalidData, err)
+        })?;
+        // A basic filter has a 32-bit element count. Each Golomb-Rice code needs
+        // at least a unary terminator and the 19 bits of its remainder.
+        if count > u64::from(u32::MAX) || (count * 20).div_ceil(8) > body.len() as u64 {
+            return Err(bitcoin::io::Error::from(bitcoin::io::ErrorKind::InvalidData).into());
+        }
         self.block_filter
-            .match_any(&self.block_hash, scripts.map(|script| script.to_bytes()))
-            .expect("vec reader is infallible")
+            .match_any(&self.block_hash, scripts.map(|script| script.as_bytes()))
     }
 
     pub fn into_filter(self) -> BlockFilter {
