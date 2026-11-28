@@ -20,7 +20,7 @@ use super::{
     error::{CFHeaderSyncError, CFilterSyncError, HeaderSyncError},
     graph::{AcceptHeaderChanges, BlockTree, HeaderRejection},
     CFHeaderBatch, CFHeaderChanges, ChainState, Filter, FilterCheck, FilterHeaderRequest,
-    FilterRequestState, HeaderSyncEffect, HeaderValidationExt, PeerId,
+    FilterRequestState, FilterVoter, HeaderSyncEffect, HeaderValidationExt, PeerId,
 };
 use crate::{chain::BlockHeaderChanges, messages::Event, Dialog, Info};
 use crate::{FilterType, IndexedFilter};
@@ -177,7 +177,7 @@ impl Chain {
     // Sync the compact filter headers, possibly encountering conflicts
     pub(crate) fn sync_cf_headers(
         &mut self,
-        peer_id: PeerId,
+        voter: FilterVoter,
         cf_headers: CFHeaders,
     ) -> Result<CFHeaderChanges, CFHeaderSyncError> {
         let batch: CFHeaderBatch = cf_headers.into();
@@ -229,7 +229,7 @@ impl Chain {
 
         let mut agreeing_peers = match self.request_state.pending_batch.take() {
             Some((agreeing_peers, pending)) => {
-                if agreeing_peers.contains(&peer_id) {
+                if agreeing_peers.contains(&voter) {
                     self.request_state.pending_batch = Some((agreeing_peers, pending));
                     return Ok(CFHeaderChanges::AddedToQueue);
                 }
@@ -240,7 +240,7 @@ impl Chain {
             }
             None => Vec::new(),
         };
-        agreeing_peers.push(peer_id);
+        agreeing_peers.push(voter);
         if self
             .request_state
             .agreement_state
@@ -444,6 +444,7 @@ impl Chain {
 
     // Clear the filter header cache to rescan the filters for new scripts.
     pub(crate) fn clear_filters(&mut self) {
+        self.clear_compact_filter_queue();
         self.header_chain.reset_filter_state();
         self.filter_batches.clear();
         self.cf_plan = CfPlan::NotStarted;
@@ -566,23 +567,26 @@ impl Chain {
     }
 
     // Handle the filter checkpoints of `peer`.
-    pub(crate) fn sync_cf_checkpoints(&mut self, peer: PeerId, checkpoints: CFCheckpt) {
+    pub(crate) fn sync_cf_checkpoints(&mut self, peer: PeerId, voter: FilterVoter, checkpoints: CFCheckpt) {
         let CfPlan::Checkpoints {
             stop,
             stop_hash,
             first,
             votes,
+            asked,
             ..
         } = &mut self.cf_plan
         else {
             return;
         };
-        if checkpoints.stop_hash != *stop_hash
+        if !asked.contains(&peer)
+            || checkpoints.filter_type != u8::from(self.filter_type)
+            || checkpoints.stop_hash != *stop_hash
             || checkpoints.filter_headers.len() as u32 != *stop / CHECKPOINT_INTERVAL
         {
             return;
         }
-        match votes.vote(peer, checkpoints.filter_headers) {
+        match votes.vote(voter, checkpoints.filter_headers) {
             Vote::Waiting => (),
             Vote::Agreed(agreed) => {
                 self.cf_plan = match Ranges::new(agreed, *first) {
@@ -832,6 +836,34 @@ mod tests {
             retry.start_height, original.start_height,
             "a stop-hash response permanently advanced past missing filters"
         );
+    }
+
+    #[test]
+    fn filters_wait_for_agreement_from_distinct_network_groups() {
+        use crate::network::FilterVoter;
+        use bitcoin::p2p::address::AddrV2;
+        let group = |ip: &str| FilterVoter::group(&AddrV2::Ipv4(ip.parse().unwrap())).unwrap();
+        let first = group("192.0.2.1");
+        let neighbor = group("192.0.2.2");
+        let independent = group("198.51.100.1");
+        let mapped = FilterVoter::group(&AddrV2::Ipv6("::ffff:192.0.2.9".parse().unwrap())).unwrap();
+        let scenario = load_scenario();
+        let mut chain = new_regtest(base_block(), 2);
+        chain.sync_chain(scenario.most_work_headers()).unwrap();
+        let req = chain.next_cf_header_message();
+        let headers = CFHeaders {
+            filter_type: 0,
+            stop_hash: req.stop_hash,
+            previous_filter_header: scenario.prev_header(),
+            filter_hashes: scenario.n_most_work_filter_hashes(5),
+        };
+        for voter in [first, neighbor, mapped] {
+            assert_eq!(chain.sync_cf_headers(voter, headers.clone()).unwrap(), CFHeaderChanges::AddedToQueue);
+            assert!(!chain.is_cf_headers_synced());
+            assert!(chain.next_filter_message(1.into()).is_none());
+        }
+        assert_eq!(chain.sync_cf_headers(independent, headers).unwrap(), CFHeaderChanges::Extended);
+        assert!(chain.next_filter_message(1.into()).is_some());
     }
 
     #[test]

@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use bitcoin::{bip158::FilterHeader, hashes::Hash};
 
-use crate::network::PeerId;
+use crate::network::{FilterVoter, PeerId};
 
 /// Blocks between two checkpoints, as BIP-157 defines them.
 pub(crate) const CHECKPOINT_INTERVAL: u32 = 1_000;
@@ -39,7 +39,7 @@ pub(crate) enum Vote {
 #[derive(Debug)]
 pub(crate) struct CheckpointVotes {
     required: usize,
-    answer: Option<(Vec<FilterHeader>, Vec<PeerId>)>,
+    answer: Option<(Vec<FilterHeader>, Vec<FilterVoter>)>,
 }
 
 impl CheckpointVotes {
@@ -50,7 +50,7 @@ impl CheckpointVotes {
         }
     }
 
-    pub(crate) fn vote(&mut self, peer: PeerId, checkpoints: Vec<FilterHeader>) -> Vote {
+    pub(crate) fn vote(&mut self, peer: FilterVoter, checkpoints: Vec<FilterHeader>) -> Vote {
         let (expected, peers) = self.answer.get_or_insert_with(|| (checkpoints.clone(), Vec::new()));
         if *expected != checkpoints {
             return Vote::Conflict;
@@ -264,6 +264,16 @@ mod tests {
         let mut votes = CheckpointVotes::new(2);
         votes.vote(1.into(), checkpoints(3));
         assert_eq!(votes.vote(2.into(), checkpoints(4)), Vote::Conflict);
+    }
+
+    #[test]
+    fn different_connections_in_one_network_group_supply_one_checkpoint_vote() {
+        use bitcoin::p2p::address::AddrV2;
+        let group = |s: &str| FilterVoter::group(&AddrV2::Ipv6(s.parse().unwrap())).unwrap();
+        let mut votes = CheckpointVotes::new(2);
+        assert_eq!(votes.vote(group("2001:db8:1::1"), checkpoints(2)), Vote::Waiting);
+        assert_eq!(votes.vote(group("2001:db8:ffff::2"), checkpoints(2)), Vote::Waiting);
+        assert_eq!(votes.vote(group("2001:db9::3"), checkpoints(2)), Vote::Agreed(checkpoints(2)));
     }
 
     #[test]

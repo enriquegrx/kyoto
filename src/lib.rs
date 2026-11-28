@@ -388,6 +388,7 @@ enum NodeState {
 #[derive(Debug)]
 struct Config {
     required_peers: u8,
+    filter_header_quorum: Option<u8>,
     white_list: Vec<TrustedPeer>,
     whitelist_only: bool,
     retry_whitelist: bool,
@@ -403,6 +404,7 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             required_peers: 1,
+            filter_header_quorum: None,
             white_list: Default::default(),
             whitelist_only: Default::default(),
             retry_whitelist: Default::default(),

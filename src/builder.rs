@@ -88,6 +88,17 @@ impl Builder {
         self
     }
 
+    /// Require this many matching votes for filter checkpoints and unanchored
+    /// filter headers. The node maintains enough connections to collect them;
+    /// a single peer can still download filters or ranges anchored by that quorum.
+    /// On public networks a quorum greater than one counts distinct IPv4 /16,
+    /// IPv6 /32 or onion key-prefix groups. Without this option the threshold
+    /// follows [`Self::required_peers`] as before.
+    pub fn filter_header_quorum(mut self, peers: u8) -> Self {
+        self.config.filter_header_quorum = Some(peers.clamp(MIN_PEERS, MAX_PEERS));
+        self
+    }
+
     /// Initialize the chain state of the node with previous information or a starting checkpoint.
     /// This information will be used to inform the client of any block reorganizations and to
     /// enforce consensus rules on proof of work.

@@ -25,7 +25,7 @@ use bitcoin::{
     FilterHash, FilterHeader, ScriptBuf, Target, Work,
 };
 
-use crate::network::PeerId;
+use crate::network::{FilterVoter, PeerId};
 use crate::HashCheckpoint;
 
 const MAX_PREV_STOP_HASHES: usize = 3;
@@ -112,7 +112,7 @@ pub(crate) struct FilterCommitment {
 #[derive(Debug, Clone)]
 pub(crate) struct FilterRequestState {
     pub last_filter_header_request: Option<FilterHeaderRequest>,
-    pub pending_batch: Option<(Vec<PeerId>, CFHeaderBatch)>,
+    pub pending_batch: Option<(Vec<FilterVoter>, CFHeaderBatch)>,
     pub agreement_state: FilterHeaderAgreements,
     prev_cf_header_stop_hashes: VecDeque<BlockHash>,
 }
@@ -159,7 +159,7 @@ impl FilterHeaderAgreements {
         Self { required }
     }
 
-    pub(crate) fn enough_agree(&self, peers: &[PeerId]) -> bool {
+    pub(crate) fn enough_agree(&self, peers: &[FilterVoter]) -> bool {
         peers.len() >= self.required as usize
     }
 

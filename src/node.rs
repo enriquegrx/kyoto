@@ -36,7 +36,7 @@ use crate::{
     error::FetchBlockError,
     messages::ClientRequest,
     network::{
-        peer_map::PeerMap, LastBlockMonitor, MainThreadMessage, PeerId, PeerMessage,
+        peer_map::PeerMap, FilterVoter, LastBlockMonitor, MainThreadMessage, PeerId, PeerMessage,
         PeerThreadMessage,
     },
     Config, IndexedBlock, NodeState, Package,
@@ -61,6 +61,7 @@ pub struct Node {
     chain: Chain,
     peer_map: PeerMap,
     required_peers: PeerRequirement,
+    diverse_filter_peers: bool,
     dialog: Arc<Dialog>,
     block_queue: BlockQueue,
     client_recv: UnboundedReceiver<ClientMessage>,
@@ -78,6 +79,7 @@ impl Node {
     pub(crate) fn new(network: Network, config: Config) -> (Self, Client) {
         let Config {
             required_peers,
+            filter_header_quorum,
             white_list,
             whitelist_only,
             retry_whitelist,
@@ -115,11 +117,12 @@ impl Node {
         let chain_state = chain_state.unwrap_or(ChainState::Checkpoint(
             HashCheckpoint::from_genesis(network),
         ));
+        let quorum = filter_header_quorum.unwrap_or(required_peers);
         let chain = Chain::new(
             network,
             chain_state,
             Arc::clone(&dialog),
-            required_peers,
+            quorum,
             filter_type,
         );
         (
@@ -127,7 +130,8 @@ impl Node {
                 state,
                 chain,
                 peer_map,
-                required_peers: required_peers.into(),
+                required_peers: required_peers.max(quorum).into(),
+                diverse_filter_peers: network != Network::Regtest && filter_header_quorum.is_some_and(|q| q > 1),
                 dialog,
                 block_queue: BlockQueue::new(peer_timeout_config.response_timeout),
                 client_recv: crx,
@@ -195,7 +199,9 @@ impl Node {
                                 }
                                 PeerMessage::FilterCheckpoints(checkpoints) => {
                                     crate::debug!(format!("[{}]: filter checkpoints", peer_thread.nonce));
-                                    self.chain.sync_cf_checkpoints(peer_thread.nonce, checkpoints);
+                                    if let Some(voter) = self.filter_voter(peer_thread.nonce) {
+                                        self.chain.sync_cf_checkpoints(peer_thread.nonce, voter, checkpoints);
+                                    }
                                 }
                                 PeerMessage::FilterHeaders(cf_headers) => {
                                     crate::debug!(format!("[{}]: filter headers", peer_thread.nonce));
@@ -358,7 +364,7 @@ impl Node {
             });
             match self.peer_map.next_peer().await {
                 Some(address) => {
-                    if self.peer_map.dispatch(address).await.is_err() {
+                    if self.can_add_filter_group(&address.network_addr().0) && self.peer_map.dispatch(address).await.is_err() {
                         self.dialog.send_warning(Warning::CouldNotConnect);
                     }
                 }
@@ -379,12 +385,27 @@ impl Node {
         // optional: without one the node goes on with the peers it has.
         if live >= required && live < self.race_candidate_peers() {
             if let Some(address) = self.peer_map.next_candidate().await {
-                if self.peer_map.dispatch(address).await.is_err() {
+                if self.can_add_filter_group(&address.network_addr().0) && self.peer_map.dispatch(address).await.is_err() {
                     self.dialog.send_warning(Warning::CouldNotConnect);
                 }
             }
         }
         Ok(())
+    }
+
+    // Reserve quorum connections for distinct network groups even when two offered
+    // peers are aliases. Gossip has its own connection and does not supply votes.
+    fn can_add_filter_group(&self, addr: &bitcoin::p2p::address::AddrV2) -> bool {
+        if !self.diverse_filter_peers { return true; }
+        FilterVoter::group(addr).is_some_and(|group| {
+            self.peer_map.peer_info().iter().all(|(addr, _)| FilterVoter::group(addr) != Some(group))
+        })
+    }
+
+    fn filter_voter(&self, peer: PeerId) -> Option<FilterVoter> {
+        if !self.filter_peers.contains(&peer) { return None; }
+        let addr = self.peer_map.address_of(peer)?;
+        if self.diverse_filter_peers { FilterVoter::group(&addr) } else { Some(FilterVoter::Connection(peer)) }
     }
 
     // The connections the node holds while the race wants another candidate.
@@ -756,6 +777,7 @@ impl Node {
         peer_id: PeerId,
         cf_headers: CFHeaders,
     ) -> Option<MainThreadMessage> {
+        let voter = self.filter_voter(peer_id)?;
         if self.chain.uses_cf_ranges() {
             return match self.chain.sync_cf_header_range(peer_id, cf_headers) {
                 RangeCheck::Accepted | RangeCheck::Unrequested => None,
@@ -768,7 +790,7 @@ impl Node {
                 }
             };
         }
-        match self.chain.sync_cf_headers(peer_id, cf_headers) {
+        match self.chain.sync_cf_headers(voter, cf_headers) {
             Ok(potential_message) => match potential_message {
                 CFHeaderChanges::AddedToQueue => None,
                 // Filter batches go to each peer separately, see `request_filters`.
