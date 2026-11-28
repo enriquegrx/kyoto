@@ -9,20 +9,22 @@
     <a href="https://github.com/2140-dev/kyoto/blob/master/LICENSE"><img alt="MIT or Apache-2.0 Licensed" src="https://img.shields.io/badge/license-MIT%2FApache--2.0-blue.svg"/></a>
     <a href="https://github.com/2140-dev/kyoto/actions?query=workflow%3A%22Build+%26+Test%22"><img alt="CI Status" src="https://github.com/2140-dev/kyoto/workflows/CI/badge.svg"/></a>
     <a href="https://docs.rs/bip157"><img alt="API Docs" src="https://img.shields.io/badge/docs.rs-bip157-green"/></a>
-    <a href="https://blog.rust-lang.org/2022/08/11/Rust-1.63.0.html"><img alt="Rustc Version 1.63.0+" src="https://img.shields.io/badge/rustc-1.63.0%2B-lightgrey.svg"/></a>
+    <a href="https://blog.rust-lang.org/2022/08/11/Rust-1.63.0.html"><img alt="Rustc Version 1.84.0+" src="https://img.shields.io/badge/rustc-1.63.0%2B-lightgrey.svg"/></a>
   </p>
 </div>
 
-> **This is a fork.** It is [Kyoto](https://github.com/2140-dev/kyoto) 0.8.1 with changes made for
+> **This is a fork.** It is [Kyoto](https://github.com/2140-dev/kyoto) 0.9.0 with changes made for
 > [Nido](https://git.semillabitcoin.com/semillabitcoin/nido), a Sparrow Wallet companion by
 > [Semilla Bitcoin](https://semillabitcoin.com). It is not an official release of Kyoto: for that,
 > use the upstream repository and the `bip157` crate.
 >
-> The changes, on top of upstream 0.8.1, are about downloading compact filters faster and more
+> The changes, on top of upstream 0.9.0, are about downloading compact filters faster and more
 > reliably from public peers:
 >
 > - filter batches are downloaded from several peers at once, and peers race to serve them, so
 >   the fastest one downloads the rest; peers much slower than the best are dropped;
+> - the pending-event budget also reserves space for every filter already assigned to a peer,
+>   so a slow client can resume without losing filters or issuing duplicate batches;
 > - filter headers are synced in ranges checked against agreed checkpoints;
 > - several blocks are requested at once;
 > - fixes to peer handling: no duplicate connections, optional reconnection to whitelisted peers,

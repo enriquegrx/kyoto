@@ -43,7 +43,7 @@ use crate::{
 };
 
 use super::{
-    client::Client,
+    client::{Client, EventReceiver},
     error::NodeError,
     messages::{ClientMessage, Event, Info, SyncUpdate, Warning},
     Dialog,
@@ -95,9 +95,10 @@ impl Node {
         let (warn_tx, warn_rx) = mpsc::channel::<Warning>(512);
         let (event_tx, event_rx) = mpsc::unbounded_channel::<Event>();
         let (ctx, crx) = mpsc::unbounded_channel::<ClientMessage>();
-        let client = Client::new(info_rx, warn_rx, event_rx, ctx);
         // A structured way to talk to the client
         let dialog = Arc::new(Dialog::new(info_tx, warn_tx, event_tx));
+        let event_rx = EventReceiver::new(event_rx, Arc::clone(&dialog.pending_events));
+        let client = Client::new(info_rx, warn_rx, event_rx, ctx);
         // We always assume we are behind
         let state = NodeState::Behind;
         // Configure the peer manager
@@ -770,8 +771,8 @@ impl Node {
                     }
                 }
                 HeaderSyncEffect::Reorg(reorgs) => {
-                    if self.state != NodeState::HeadersSynced {
-                        self.state = NodeState::HeadersSynced;
+                    if self.state != NodeState::Behind {
+                        self.state = NodeState::Behind;
                     }
                     self.dialog
                         .send_info(Info::NewChainHeight(self.chain.header_chain.height()));

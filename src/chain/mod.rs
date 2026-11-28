@@ -142,7 +142,7 @@ impl FilterRequestState {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct FilterHeaderRequest {
     pub start_height: u32,
     pub stop_hash: BlockHash,

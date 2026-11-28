@@ -109,6 +109,7 @@ impl FilterBatches {
         peer: PeerId,
         next_deliver: u32,
         tip: u32,
+        event_slots: usize,
         hash_at: impl Fn(u32) -> Option<BlockHash>,
     ) -> Option<Batch> {
         if let Some(batch) = self.batch_of(peer) {
@@ -129,11 +130,14 @@ impl FilterBatches {
             .assigned_until
             .unwrap_or(next_deliver)
             .max(next_deliver);
+        let stop = start.saturating_add(self.batch_size).min(tip);
+        // Every still-undelivered height, including another peer's batch or a buffered
+        // filter, can become an event. Reserve it only once, even when a peer helps.
         if start <= tip
+            && ((stop - next_deliver) as usize) < event_slots
             && start < next_deliver + BATCHES_AHEAD * (self.batch_size + 1)
             && self.fits_ahead()
         {
-            let stop = (start + self.batch_size).min(tip);
             let stop_hash = hash_at(stop)?;
             let batch = Batch {
                 start,
@@ -277,9 +281,15 @@ mod tests {
     #[test]
     fn each_peer_gets_the_next_batch() {
         let mut batches = FilterBatches::default();
-        let a = batches.assign(1.into(), 100, 10_000, hash).unwrap();
-        let b = batches.assign(2.into(), 100, 10_000, hash).unwrap();
-        let c = batches.assign(3.into(), 100, 10_000, hash).unwrap();
+        let a = batches
+            .assign(1.into(), 100, 10_000, usize::MAX, hash)
+            .unwrap();
+        let b = batches
+            .assign(2.into(), 100, 10_000, usize::MAX, hash)
+            .unwrap();
+        let c = batches
+            .assign(3.into(), 100, 10_000, usize::MAX, hash)
+            .unwrap();
         assert_eq!(range(&a), (100, 1099));
         assert_eq!(range(&b), (1100, 2099));
         assert_eq!(range(&c), (2100, 3099));
@@ -287,25 +297,50 @@ mod tests {
     }
 
     #[test]
+    fn slow_clients_reserve_capacity_across_peers_and_resume() {
+        let mut batches = FilterBatches::with_batch_size(2);
+        let first = batches.assign(1.into(), 100, 110, 5, hash).unwrap();
+        assert_eq!(range(&first), (100, 102));
+        // Only two more slots remain. A second three-filter batch would overrun them.
+        assert!(batches.assign(2.into(), 100, 110, 5, hash).is_none());
+        // Retrying an existing reservation does not consume additional slots.
+        batches.forget_peer(1.into());
+        let retry = batches.assign(2.into(), 100, 110, 0, hash).unwrap();
+        assert_eq!(range(&retry), (100, 102));
+        // Once the client drains a queued event, the next full batch fits exactly.
+        let next = batches.assign(3.into(), 100, 110, 6, hash).unwrap();
+        assert_eq!(range(&next), (103, 105));
+        assert!(batches.assign(4.into(), 100, 110, 6, hash).is_none());
+    }
+
+    #[test]
     fn a_busy_peer_gets_its_batch_again() {
         let mut batches = FilterBatches::default();
-        let first = batches.assign(1.into(), 0, 10_000, hash).unwrap();
-        let again = batches.assign(1.into(), 0, 10_000, hash).unwrap();
+        let first = batches
+            .assign(1.into(), 0, 10_000, usize::MAX, hash)
+            .unwrap();
+        let again = batches
+            .assign(1.into(), 0, 10_000, usize::MAX, hash)
+            .unwrap();
         assert_eq!(range(&first), range(&again));
     }
 
     #[test]
     fn the_last_batch_stops_at_the_tip() {
         let mut batches = FilterBatches::default();
-        let batch = batches.assign(1.into(), 500, 800, hash).unwrap();
+        let batch = batches
+            .assign(1.into(), 500, 800, usize::MAX, hash)
+            .unwrap();
         assert_eq!(range(&batch), (500, 800));
-        assert!(batches.assign(2.into(), 500, 800, hash).is_none());
+        assert!(batches
+            .assign(2.into(), 500, 800, usize::MAX, hash)
+            .is_none());
     }
 
     #[test]
     fn filters_are_checked_in_order_per_peer() {
         let mut batches = FilterBatches::default();
-        batches.assign(1.into(), 0, 1, hash).unwrap();
+        batches.assign(1.into(), 0, 1, usize::MAX, hash).unwrap();
         assert_eq!(batches.receive(1.into(), 1), Received::OutOfOrder);
         assert_eq!(
             batches.receive(1.into(), 0),
@@ -323,12 +358,18 @@ mod tests {
     #[test]
     fn a_finished_peer_takes_the_next_free_batch() {
         let mut batches = FilterBatches::default();
-        batches.assign(1.into(), 0, 10_000, hash).unwrap();
-        batches.assign(2.into(), 0, 10_000, hash).unwrap();
+        batches
+            .assign(1.into(), 0, 10_000, usize::MAX, hash)
+            .unwrap();
+        batches
+            .assign(2.into(), 0, 10_000, usize::MAX, hash)
+            .unwrap();
         for height in 1000..2000 {
             batches.receive(2.into(), height);
         }
-        let next = batches.assign(2.into(), 0, 10_000, hash).unwrap();
+        let next = batches
+            .assign(2.into(), 0, 10_000, usize::MAX, hash)
+            .unwrap();
         assert_eq!(range(&next), (2000, 2999));
     }
 
@@ -336,14 +377,16 @@ mod tests {
     fn requests_stop_a_bounded_distance_ahead() {
         let mut batches = FilterBatches::default();
         for peer in 0..BATCHES_AHEAD {
-            assert!(batches.assign(peer.into(), 0, 1_000_000, hash).is_some());
+            assert!(batches
+                .assign(peer.into(), 0, 1_000_000, usize::MAX, hash)
+                .is_some());
         }
         assert!(batches
-            .assign(BATCHES_AHEAD.into(), 0, 1_000_000, hash)
+            .assign(BATCHES_AHEAD.into(), 0, 1_000_000, usize::MAX, hash)
             .is_none());
         // Delivering the lowest batch moves the window.
         let next = batches
-            .assign(BATCHES_AHEAD.into(), 1000, 1_000_000, hash)
+            .assign(BATCHES_AHEAD.into(), 1000, 1_000_000, usize::MAX, hash)
             .unwrap();
         assert_eq!(next.start, BATCHES_AHEAD * 1000);
     }
@@ -351,10 +394,16 @@ mod tests {
     #[test]
     fn a_batch_of_a_gone_peer_goes_to_another_peer() {
         let mut batches = FilterBatches::default();
-        batches.assign(1.into(), 0, 10_000, hash).unwrap();
-        batches.assign(2.into(), 0, 10_000, hash).unwrap();
+        batches
+            .assign(1.into(), 0, 10_000, usize::MAX, hash)
+            .unwrap();
+        batches
+            .assign(2.into(), 0, 10_000, usize::MAX, hash)
+            .unwrap();
         batches.forget_peer(1.into());
-        let taken = batches.assign(3.into(), 0, 10_000, hash).unwrap();
+        let taken = batches
+            .assign(3.into(), 0, 10_000, usize::MAX, hash)
+            .unwrap();
         assert_eq!(range(&taken), (0, 999));
     }
 
@@ -362,12 +411,18 @@ mod tests {
     fn an_idle_peer_helps_with_a_slow_lowest_batch() {
         let mut batches = FilterBatches::default();
         for peer in 0..BATCHES_AHEAD {
-            batches.assign(peer.into(), 0, 1_000_000, hash).unwrap();
+            batches
+                .assign(peer.into(), 0, 1_000_000, usize::MAX, hash)
+                .unwrap();
         }
         let idle = PeerId::from(BATCHES_AHEAD);
-        assert!(batches.assign(idle, 0, 1_000_000, hash).is_none());
+        assert!(batches
+            .assign(idle, 0, 1_000_000, usize::MAX, hash)
+            .is_none());
         batches.age(0, HELP_AFTER);
-        let help = batches.assign(idle, 0, 1_000_000, hash).unwrap();
+        let help = batches
+            .assign(idle, 0, 1_000_000, usize::MAX, hash)
+            .unwrap();
         assert_eq!(range(&help), (0, 999));
         // Whichever peer finishes first ends the batch; the other one's filters are ignored.
         for height in 0..1000 {
@@ -381,21 +436,37 @@ mod tests {
         let mut batches = FilterBatches::default();
         // About 30 MB a batch: two batches ahead fit in the budget, a third does not.
         let size = BUFFER_BUDGET / 2 / 1000 - 1000;
-        batches.assign(0.into(), 0, 1_000_000, hash).unwrap();
+        batches
+            .assign(0.into(), 0, 1_000_000, usize::MAX, hash)
+            .unwrap();
         batches.note_filter_size(size);
         assert_eq!(
-            range(&batches.assign(1.into(), 0, 1_000_000, hash).unwrap()),
+            range(
+                &batches
+                    .assign(1.into(), 0, 1_000_000, usize::MAX, hash)
+                    .unwrap()
+            ),
             (1000, 1999)
         );
         assert_eq!(
-            range(&batches.assign(2.into(), 0, 1_000_000, hash).unwrap()),
+            range(
+                &batches
+                    .assign(2.into(), 0, 1_000_000, usize::MAX, hash)
+                    .unwrap()
+            ),
             (2000, 2999)
         );
-        assert!(batches.assign(3.into(), 0, 1_000_000, hash).is_none());
+        assert!(batches
+            .assign(3.into(), 0, 1_000_000, usize::MAX, hash)
+            .is_none());
         // The idle peer still helps with the lowest batch once it is slow.
         batches.age(0, HELP_AFTER);
         assert_eq!(
-            range(&batches.assign(3.into(), 0, 1_000_000, hash).unwrap()),
+            range(
+                &batches
+                    .assign(3.into(), 0, 1_000_000, usize::MAX, hash)
+                    .unwrap()
+            ),
             (0, 999)
         );
     }
@@ -404,30 +475,46 @@ mod tests {
     fn buffered_filters_count_against_the_budget_until_delivered() {
         let mut batches = FilterBatches::default();
         let size = BUFFER_BUDGET / 2 / 1000 - 1000;
-        batches.assign(0.into(), 0, 1_000_000, hash).unwrap();
+        batches
+            .assign(0.into(), 0, 1_000_000, usize::MAX, hash)
+            .unwrap();
         batches.note_filter_size(size);
-        batches.assign(1.into(), 0, 1_000_000, hash).unwrap();
+        batches
+            .assign(1.into(), 0, 1_000_000, usize::MAX, hash)
+            .unwrap();
         // Peer 1 finishes its batch ahead of the lowest one: its filters wait in the buffer.
         for height in 1000..2000 {
             batches.receive(1.into(), height);
             buffer_filter(&mut batches, height, size);
         }
-        batches.assign(2.into(), 0, 1_000_000, hash).unwrap();
-        assert!(batches.assign(3.into(), 0, 1_000_000, hash).is_none());
+        batches
+            .assign(2.into(), 0, 1_000_000, usize::MAX, hash)
+            .unwrap();
+        assert!(batches
+            .assign(3.into(), 0, 1_000_000, usize::MAX, hash)
+            .is_none());
         // Delivering them frees the budget.
         for height in 1000..2000 {
             batches.take(height);
         }
-        assert!(batches.assign(3.into(), 0, 1_000_000, hash).is_some());
+        assert!(batches
+            .assign(3.into(), 0, 1_000_000, usize::MAX, hash)
+            .is_some());
     }
 
     #[test]
     fn clear_starts_again_from_the_next_height_to_deliver() {
         let mut batches = FilterBatches::default();
-        batches.assign(1.into(), 0, 10_000, hash).unwrap();
-        batches.assign(2.into(), 0, 10_000, hash).unwrap();
+        batches
+            .assign(1.into(), 0, 10_000, usize::MAX, hash)
+            .unwrap();
+        batches
+            .assign(2.into(), 0, 10_000, usize::MAX, hash)
+            .unwrap();
         batches.clear();
-        let batch = batches.assign(2.into(), 300, 10_000, hash).unwrap();
+        let batch = batches
+            .assign(2.into(), 300, 10_000, usize::MAX, hash)
+            .unwrap();
         assert_eq!(range(&batch), (300, 1299));
     }
 }
